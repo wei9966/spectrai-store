@@ -15,8 +15,8 @@ public enum NativeAXActionService {
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
     ]
 
-    public static func press(pid: pid_t, axPath: [Int], expected: DetectedElement) throws {
-        let element = try resolveElement(pid: pid, axPath: axPath, expected: expected)
+    public static func press(pid: pid_t, axPath: [Int], expected: DetectedElement, strictBackground: Bool = false) throws {
+        let element = try resolveElement(pid: pid, axPath: axPath, expected: expected, strictBackground: strictBackground)
         guard actionNames(of: element).contains(kAXPressAction as String) else {
             throw NativeAXActionError.unsupported("AXPress is not available for \(expected.role)")
         }
@@ -27,12 +27,12 @@ public enum NativeAXActionService {
         }
     }
 
-    public static func setValue(pid: pid_t, axPath: [Int], expected: DetectedElement, text: String, clearExisting: Bool) throws {
+    public static func setValue(pid: pid_t, axPath: [Int], expected: DetectedElement, text: String, clearExisting: Bool, strictBackground: Bool = false) throws {
         guard textInputRoles.contains(expected.role) else {
             throw NativeAXActionError.unsupported("AXSetValue is only enabled for text input roles, got \(expected.role)")
         }
 
-        let element = try resolveElement(pid: pid, axPath: axPath, expected: expected)
+        let element = try resolveElement(pid: pid, axPath: axPath, expected: expected, strictBackground: strictBackground)
         let actualRole = copyStringAttribute(element, kAXRoleAttribute as CFString) ?? expected.role
         guard textInputRoles.contains(actualRole) else {
             throw NativeAXActionError.stale("Resolved AX element role changed to \(actualRole)")
@@ -47,16 +47,22 @@ public enum NativeAXActionService {
             throw NativeAXActionError.unsupported("Existing AXValue is not readable for append mode")
         }
 
-        _ = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
-        let focusResult = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        guard focusResult == .success || focusResult == .attributeUnsupported || focusResult == .actionUnsupported else {
-            throw NativeAXActionError.axFailure("AXFocused failed with code \(focusResult.rawValue)")
+        if !strictBackground {
+            _ = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+            let focusResult = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            guard focusResult == .success || focusResult == .attributeUnsupported || focusResult == .actionUnsupported else {
+                throw NativeAXActionError.axFailure("AXFocused failed with code \(focusResult.rawValue)")
+            }
         }
 
         var settable = DarwinBoolean(false)
         let settableResult = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
         guard settableResult == .success, settable.boolValue else {
-            throw NativeAXActionError.unsupported("AXValue is not settable")
+            throw NativeAXActionError.unsupported(
+                strictBackground
+                    ? "AXValue is not settable without raising/focusing window"
+                    : "AXValue is not settable"
+            )
         }
 
         let setResult = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, newValue as CFTypeRef)
@@ -65,7 +71,11 @@ public enum NativeAXActionService {
         }
     }
 
-    private static func resolveElement(pid: pid_t, axPath: [Int], expected: DetectedElement) throws -> AXUIElement {
+    public static func resolveLiveElement(pid: pid_t, axPath: [Int], expected: DetectedElement, strictBackground: Bool = true) throws -> AXUIElement {
+        try resolveElement(pid: pid, axPath: axPath, expected: expected, strictBackground: strictBackground)
+    }
+
+    private static func resolveElement(pid: pid_t, axPath: [Int], expected: DetectedElement, strictBackground: Bool) throws -> AXUIElement {
         guard !axPath.isEmpty || expected.axPath != nil else {
             throw NativeAXActionError.missingReference("AX path missing")
         }
@@ -85,7 +95,7 @@ public enum NativeAXActionService {
             AXUIElementSetMessagingTimeout(current, messagingTimeout)
         }
 
-        try validate(current, expected: expected)
+        try validate(current, expected: expected, strictBackground: strictBackground)
         return current
     }
 
@@ -98,17 +108,31 @@ public enum NativeAXActionService {
         return (childrenRef as? [AXUIElement]) ?? []
     }
 
-    private static func validate(_ element: AXUIElement, expected: DetectedElement) throws {
+    private static func validate(_ element: AXUIElement, expected: DetectedElement, strictBackground: Bool) throws {
         let actualRole = copyStringAttribute(element, kAXRoleAttribute as CFString) ?? ""
         guard actualRole == expected.role else {
             throw NativeAXActionError.stale("Resolved AX role \(actualRole) != expected \(expected.role)")
         }
 
+        let actualIdentifier = copyStringAttribute(element, kAXIdentifierAttribute as CFString)
+        if let expectedId = expected.identifier, !expectedId.isEmpty {
+            guard actualIdentifier == expectedId else {
+                throw NativeAXActionError.stale("Resolved AX identifier \(actualIdentifier ?? "nil") != expected \(expectedId)")
+            }
+        }
+
         let actualLabel = elementLabel(element)
-        let labelOK = labelsMatch(expected.label, actualLabel)
+        let labelOK = expected.label.isEmpty ? true : labelsMatch(expected.label, actualLabel)
         let boundsOK = boundsMatch(copyBounds(element), expected.bounds)
 
-        if !labelOK && !boundsOK {
+        if strictBackground {
+            if !textInputRoles.contains(actualRole) && !labelOK {
+                throw NativeAXActionError.stale("Resolved AX element label changed from '\(expected.label)' to '\(actualLabel)'")
+            }
+            if !boundsOK {
+                throw NativeAXActionError.stale("Resolved AX element bounds shifted beyond tolerance")
+            }
+        } else if !labelOK && !boundsOK {
             throw NativeAXActionError.stale("Resolved AX element no longer matches expected label/bounds")
         }
     }

@@ -92,17 +92,41 @@ public final class Dispatcher: @unchecked Sendable {
 
         case OpName.detectElements.rawValue:
             let p = try decodeParams(DetectElementsParams.self, from: request.params)
+            let skipCapture = p.skipCapture ?? false
             let detectionMode: DetectionMode = {
+                if skipCapture { return .ax_only }
                 guard let modeStr = p.mode, let m = DetectionMode(rawValue: modeStr) else { return .auto }
                 return m
             }()
+            var rootAXElement: AXUIElement? = nil
+            var rootAXPath: [Int]? = nil
+            var resolvedPid = p.pid.map { pid_t($0) }
+            if let rootSid = p.rootSnapshotId, let rootEid = p.rootElementId {
+                guard let ref = SnapshotManager.shared.getElementReference(snapshotId: rootSid, elementId: rootEid),
+                      let refPid = ref.processId,
+                      let axPath = ref.element.axPath else {
+                    throw DispatchError(code: .eSnapshotStale,
+                                        message: "Root element '\(rootEid)' not found or expired in snapshot '\(rootSid)'")
+                }
+                rootAXElement = try NativeAXActionService.resolveLiveElement(
+                    pid: refPid,
+                    axPath: axPath,
+                    expected: ref.element,
+                    strictBackground: true
+                )
+                rootAXPath = axPath
+                if resolvedPid == nil { resolvedPid = refPid }
+            }
             let result = try await detectionService.detect(
                 windowId: p.windowId.map { CGWindowID($0) },
-                pid: p.pid.map { pid_t($0) },
-                allowWebFocus: p.allowWebFocus ?? true,
+                pid: resolvedPid,
+                allowWebFocus: skipCapture ? false : (p.allowWebFocus ?? true),
                 maxDepth: p.maxDepth ?? 8,
                 maxCount: p.maxCount ?? 200,
-                mode: detectionMode
+                mode: detectionMode,
+                skipCapture: skipCapture,
+                rootAXElement: rootAXElement,
+                rootAXPath: rootAXPath
             )
             let snapshotId = SnapshotManager.shared.createSnapshot()
             SnapshotManager.shared.storeDetectionResult(
@@ -156,21 +180,26 @@ public final class Dispatcher: @unchecked Sendable {
             let button = parseButton(p.button)
             let clickType: ClickService.ClickType = p.clickCount >= 2 ? .double : .single
             let modifiers = parseModifiers(p.modifiers)
+            let strictBg = p.strictBackground ?? false
 
             if let sid = p.snapshotId, let eid = p.elementId,
                button == .left, clickType == .single, modifiers.isEmpty,
                let ref = SnapshotManager.shared.getElementReference(snapshotId: sid, elementId: eid),
                let pid = ref.processId, let axPath = ref.element.axPath {
                 do {
-                    try NativeAXActionService.press(pid: pid, axPath: axPath, expected: ref.element)
+                    try NativeAXActionService.press(pid: pid, axPath: axPath, expected: ref.element, strictBackground: strictBg)
                     return try encodeResult(ClickResult(
                         clickedAt: ClickPoint(x: point.x, y: point.y),
                         targetElement: target,
                         method: "axPress"
                     ))
                 } catch {
+                    if strictBg { throw error }
                     // Native AX actions are opportunistic; stale/unsupported elements fall back to HID click.
                 }
+            } else if strictBg {
+                throw DispatchError(code: .eOpUnsupported,
+                                    message: "strictBackground click requires snapshotId+elementId with AX path")
             }
 
             try await ClickService.click(
@@ -188,6 +217,7 @@ public final class Dispatcher: @unchecked Sendable {
         case OpName.type.rawValue:
             let p = try decodeParams(TypeParams.self, from: request.params)
             let method = "hidType"
+            let strictBg = p.strictBackground ?? false
             if let sid = p.snapshotId, let eid = p.elementId,
                let ref = SnapshotManager.shared.getElementReference(snapshotId: sid, elementId: eid) {
                 if let pid = ref.processId, let axPath = ref.element.axPath {
@@ -197,12 +227,17 @@ public final class Dispatcher: @unchecked Sendable {
                             axPath: axPath,
                             expected: ref.element,
                             text: p.text,
-                            clearExisting: p.clearExisting ?? false
+                            clearExisting: p.clearExisting ?? false,
+                            strictBackground: strictBg
                         )
                         return try encodeResult(TypeResult(typedChars: p.text.count, method: "axSetValue"))
                     } catch {
+                        if strictBg { throw error }
                         // Fall through to the existing focus-by-click + CGEvent typing path.
                     }
+                } else if strictBg {
+                    throw DispatchError(code: .eOpUnsupported,
+                                        message: "strictBackground type requires an AX-backed element with axPath")
                 }
 
                 let elem = ref.element
@@ -212,6 +247,9 @@ public final class Dispatcher: @unchecked Sendable {
                 )
                 try await ClickService.click(at: pt)
                 try await Task.sleep(nanoseconds: 100_000_000)
+            } else if strictBg {
+                throw DispatchError(code: .eOpUnsupported,
+                                    message: "strictBackground type requires a valid snapshotId and elementId")
             }
             try await TypeService.type(
                 p.text,
@@ -399,6 +437,13 @@ private func mapServiceError(_ error: Error) -> DispatchError {
         switch e {
         case .invalidKey(let m): return DispatchError(code: .eInvalidArgs, message: m)
         case .eventCreationFailed(let m): return DispatchError(code: .eInternal, message: m)
+        }
+    case let e as NativeAXActionError:
+        switch e {
+        case .missingReference(let m): return DispatchError(code: .eNotFound, message: m)
+        case .stale(let m): return DispatchError(code: .eSnapshotStale, message: m)
+        case .unsupported(let m): return DispatchError(code: .eOpUnsupported, message: m)
+        case .axFailure(let m): return DispatchError(code: .eAXFailure, message: m)
         }
     default:
         return DispatchError(code: .eInternal, message: error.localizedDescription)

@@ -60,7 +60,7 @@ async function handleDescribeScreen(
     }))
 
     const content = await embedAnnotatedScreenshot({
-      rawPath: detectResult.screenshotPath,
+      rawPath: detectResult.screenshotPath || '',
       annotatedPath: detectResult.annotatedPath || undefined,
       uiElements,
       applicationName: detectResult.applicationName || undefined,

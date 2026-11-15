@@ -76,6 +76,7 @@ const DetectedElementSchema = z.object({
   bounds: BoundsSchema,
   isEnabled: z.boolean(),
   isActionable: z.boolean(),
+  isPassword: z.boolean().optional(),
   parentId: z.string().nullable(),
   axPath: z.array(z.number()).nullable().optional(),
 });
@@ -90,8 +91,8 @@ const CaptureResultSchema = z.object({
 
 const DetectElementsResultSchema = z.object({
   snapshotId: z.string(),
-  screenshotPath: z.string(),
-  annotatedPath: z.string(),
+  screenshotPath: z.string().optional(),
+  annotatedPath: z.string().optional(),
   elements: z.array(DetectedElementSchema),
   applicationName: z.string().nullable(),
   windowTitle: z.string().nullable(),
@@ -163,6 +164,10 @@ const opDefs = {
       allowWebFocus: z.boolean().optional(),
       maxDepth: z.number().optional(),
       maxCount: z.number().optional(),
+      mode: z.enum(['auto', 'ax_only', 'ax_plus_vision', 'ax_plus_cdp', 'cdp_only', 'vision_only']).optional(),
+      skipCapture: z.boolean().optional(),
+      rootSnapshotId: z.string().optional(),
+      rootElementId: z.string().optional(),
     }),
     result: DetectElementsResultSchema,
   },
@@ -195,6 +200,7 @@ const opDefs = {
       button: z.enum(["left", "right", "middle"]),
       clickCount: z.number(),
       modifiers: z.array(z.string()),
+      strictBackground: z.boolean().optional(),
     }),
     result: z.object({
       clickedAt: z.object({ x: z.number(), y: z.number() }),
@@ -209,6 +215,7 @@ const opDefs = {
       delayMsPerChar: z.number().optional(),
       snapshotId: z.string().optional(),
       elementId: z.string().optional(),
+      strictBackground: z.boolean().optional(),
     }),
     result: z.object({ typedChars: z.number(), method: z.string().optional() }),
   },

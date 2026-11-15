@@ -59,6 +59,7 @@ public final class ElementDetectionService: @unchecked Sendable {
         let allowWebFocus: Bool
         let mode: DetectionMode
         let captureMaxWidth: Int?
+        let skipCapture: Bool
     }
 
     private struct CacheEntry {
@@ -131,33 +132,57 @@ public final class ElementDetectionService: @unchecked Sendable {
         maxDepth: Int = 12,
         maxCount: Int = 500,
         mode: DetectionMode = .auto,
-        captureMaxWidth: Int? = nil
+        captureMaxWidth: Int? = nil,
+        skipCapture: Bool = false,
+        rootAXElement: AXUIElement? = nil,
+        rootAXPath: [Int]? = nil
     ) async throws -> ElementDetectionResult {
         var warnings: [String] = []
         if WarmupService.shared.isPending {
             warnings.append("warmup_pending")
         }
         let effectiveCaptureMaxWidth = captureMaxWidth ?? 1280
+        let effectiveMode: DetectionMode = skipCapture ? .ax_only : mode
+        let effectiveAllowWebFocus = skipCapture ? false : allowWebFocus
 
         let targetPid: pid_t
         if let p = pid {
             targetPid = p
-        } else if let frontApp = NSWorkspace.shared.frontmostApplication {
+        } else if let wid = windowId, let ownerPid = Self.resolveOwnerPid(forWindowId: wid) {
+            targetPid = ownerPid
+        } else if !skipCapture, let frontApp = NSWorkspace.shared.frontmostApplication {
+            targetPid = frontApp.processIdentifier
+        } else if skipCapture, windowId == nil, let frontApp = NSWorkspace.shared.frontmostApplication {
             targetPid = frontApp.processIdentifier
         } else {
-            throw ElementDetectionError.axFailure("No frontmost application")
+            throw ElementDetectionError.axFailure("No target pid or window owner found")
         }
 
         let cacheKey = CacheKey(
             windowId: windowId,
             pid: targetPid,
-            allowWebFocus: allowWebFocus,
-            mode: mode,
-            captureMaxWidth: captureMaxWidth
+            allowWebFocus: effectiveAllowWebFocus,
+            mode: effectiveMode,
+            captureMaxWidth: captureMaxWidth,
+            skipCapture: skipCapture
         )
-        if let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTL {
+        let useCache = rootAXElement == nil
+        if useCache, let cached = cache[cacheKey], Date().timeIntervalSince(cached.timestamp) < cacheTTL {
             warnings.append("ax_cache_hit")
             let app = NSRunningApplication(processIdentifier: targetPid)
+            if skipCapture {
+                return ElementDetectionResult(
+                    snapshotId: nil,
+                    screenshotPath: "",
+                    annotatedPath: nil,
+                    elements: cached.result,
+                    applicationName: app?.localizedName,
+                    windowTitle: nil,
+                    windowBounds: nil,
+                    warnings: warnings,
+                    processId: targetPid
+                )
+            }
             let screenshotResult = try await ScreenCaptureService.captureScreen(maxWidth: effectiveCaptureMaxWidth)
             Self.appendScreenshotResizedWarningIfNeeded(
                 screenshotResult,
@@ -186,8 +211,33 @@ public final class ElementDetectionService: @unchecked Sendable {
 
         let windowTitle: String?
         let windowBounds: Bounds?
+        var scanRootElement = appElement
+        var scanRootPath: [Int] = []
 
-        if let focusedWin = appElement.focusedWindow() {
+        if let explicitRoot = rootAXElement {
+            AXUIElementSetMessagingTimeout(explicitRoot, axMessagingTimeout)
+            scanRootElement = Element(explicitRoot)
+            scanRootPath = rootAXPath ?? []
+            windowTitle = scanRootElement.title() ?? appElement.focusedWindow()?.title()
+            if let frame = scanRootElement.frame() {
+                windowBounds = Bounds(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height)
+            } else {
+                windowBounds = nil
+            }
+        } else if let wid = windowId {
+            guard let (matchedWin, winIndex) = Self.findWindowElement(in: rawAppElement, windowId: wid) else {
+                throw ElementDetectionError.axFailure("Window \(wid) not found in AX tree for pid \(targetPid)")
+            }
+            AXUIElementSetMessagingTimeout(matchedWin, axMessagingTimeout)
+            scanRootElement = Element(matchedWin)
+            scanRootPath = [winIndex]
+            windowTitle = scanRootElement.title()
+            if let frame = scanRootElement.frame() {
+                windowBounds = Bounds(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height)
+            } else {
+                windowBounds = nil
+            }
+        } else if let focusedWin = appElement.focusedWindow() {
             windowTitle = focusedWin.title()
             if let frame = focusedWin.frame() {
                 windowBounds = Bounds(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height)
@@ -199,17 +249,23 @@ public final class ElementDetectionService: @unchecked Sendable {
             windowBounds = nil
         }
 
-        let screenshotResult = try await ScreenCaptureService.captureScreen(maxWidth: effectiveCaptureMaxWidth)
-        Self.appendScreenshotResizedWarningIfNeeded(
-            screenshotResult,
-            requestedMaxWidth: captureMaxWidth,
-            warnings: &warnings
-        )
+        let screenshotResult: (path: String, width: Int, height: Int, displayBounds: CGRect)?
+        if skipCapture {
+            screenshotResult = nil
+        } else {
+            let captured = try await ScreenCaptureService.captureScreen(maxWidth: effectiveCaptureMaxWidth)
+            Self.appendScreenshotResizedWarningIfNeeded(
+                captured,
+                requestedMaxWidth: captureMaxWidth,
+                warnings: &warnings
+            )
+            screenshotResult = captured
+        }
 
         // S10: keep CDP parallel path, but switch ax_plus_vision to serial AX -> masked Vision.
         let cdpParallelHandle: Task<[DetectedElement], Never>?
 
-        if mode == .ax_plus_cdp {
+        if effectiveMode == .ax_plus_cdp {
             let pid = targetPid
             let mc = maxCount
             let wb = windowBounds
@@ -229,19 +285,19 @@ public final class ElementDetectionService: @unchecked Sendable {
             warnings.append("parallel_detection")
         } else {
             cdpParallelHandle = nil
-            if mode == .ax_plus_vision {
+            if effectiveMode == .ax_plus_vision {
                 warnings.append("serial_ax_then_masked_vision")
             }
         }
 
         // Phase 1: AX detection (skip for cdp_only / vision_only)
         var collected: [DetectedElement] = []
-        let needsAX = mode != .cdp_only && mode != .vision_only
+        let needsAX = effectiveMode != .cdp_only && effectiveMode != .vision_only
         if needsAX {
             var counter = 0
             let initialBudget = AXScanBudget(seconds: axScanBudgetSeconds)
             walkTree(
-                appElement,
+                scanRootElement,
                 depth: 0,
                 maxDepth: maxDepth,
                 maxCount: maxCount,
@@ -249,14 +305,14 @@ public final class ElementDetectionService: @unchecked Sendable {
                 collected: &collected,
                 counter: &counter,
                 parentId: nil,
-                axPath: [],
+                axPath: scanRootPath,
                 budget: initialBudget
             )
             if initialBudget.deadlineExceeded {
                 warnings.append("ax_deadline_exceeded_initial")
             }
 
-            if allowWebFocus && !initialBudget.deadlineExceeded {
+            if effectiveAllowWebFocus && !initialBudget.deadlineExceeded {
                 await wakeUpWebContent(
                     appElement: appElement,
                     pid: targetPid,
@@ -279,7 +335,7 @@ public final class ElementDetectionService: @unchecked Sendable {
         // Phase 2: Supplementary detection based on mode
         let isCdpCapable = Self.cdpCapableBundleIds.contains(bundleId)
 
-        switch mode {
+        switch effectiveMode {
         case .auto:
             let actionableCount = collected.filter(\.isActionable).count
             let axElementCount = collected.count
@@ -297,9 +353,9 @@ public final class ElementDetectionService: @unchecked Sendable {
                 if !supplemented {
                     if axElementCount >= autoVisionSkipThreshold {
                         warnings.append("auto_skipped_vision_ax_count_\(axElementCount)")
-                    } else if let extras = await supplementWithVision(
-                        screenshotPath: screenshotResult.path,
-                        displayBounds: screenshotResult.displayBounds,
+                    } else if let sr = screenshotResult, let extras = await supplementWithVision(
+                        screenshotPath: sr.path,
+                        displayBounds: sr.displayBounds,
                         existing: collected, maxCount: maxCount, warnings: &warnings
                     ) {
                         collected.append(contentsOf: extras)
@@ -312,7 +368,7 @@ public final class ElementDetectionService: @unchecked Sendable {
 
         case .ax_plus_vision:
             let remaining = maxCount - collected.count
-            guard remaining > 0 else { break }
+            guard remaining > 0, let sr = screenshotResult else { break }
 
             let axRects = collected.map {
                 CGRect(x: $0.bounds.x, y: $0.bounds.y, width: $0.bounds.width, height: $0.bounds.height)
@@ -322,9 +378,9 @@ public final class ElementDetectionService: @unchecked Sendable {
 
             do {
                 let visionElements = try await VisionFallbackService.detect(
-                    imagePath: screenshotResult.path,
-                    captureOrigin: screenshotResult.displayBounds.origin,
-                    captureSize: screenshotResult.displayBounds.size,
+                    imagePath: sr.path,
+                    captureOrigin: sr.displayBounds.origin,
+                    captureSize: sr.displayBounds.size,
                     existingBounds: axRects,
                     maxElements: remaining,
                     excludeRegions: excludeRegions
@@ -358,9 +414,9 @@ public final class ElementDetectionService: @unchecked Sendable {
             }
 
         case .vision_only:
-            if let extras = await visionOnlyDetect(
-                screenshotPath: screenshotResult.path,
-                displayBounds: screenshotResult.displayBounds,
+            if let sr = screenshotResult, let extras = await visionOnlyDetect(
+                screenshotPath: sr.path,
+                displayBounds: sr.displayBounds,
                 maxCount: maxCount, warnings: &warnings
             ) {
                 collected = extras
@@ -371,20 +427,22 @@ public final class ElementDetectionService: @unchecked Sendable {
             collected = Array(collected.prefix(maxCount))
         }
 
-        cache[cacheKey] = CacheEntry(result: collected, timestamp: Date())
+        if useCache {
+            cache[cacheKey] = CacheEntry(result: collected, timestamp: Date())
+        }
 
         var annotatedPath: String? = nil
-        if !collected.isEmpty {
+        if let sr = screenshotResult, !collected.isEmpty {
             annotatedPath = try? AnnotatedScreenshot.render(
-                sourcePath: screenshotResult.path,
+                sourcePath: sr.path,
                 elements: collected,
-                displayBounds: screenshotResult.displayBounds
+                displayBounds: sr.displayBounds
             )
         }
 
         return ElementDetectionResult(
             snapshotId: nil,
-            screenshotPath: screenshotResult.path,
+            screenshotPath: screenshotResult?.path ?? "",
             annotatedPath: annotatedPath,
             elements: collected,
             applicationName: appName,
@@ -661,13 +719,15 @@ public final class ElementDetectionService: @unchecked Sendable {
         let role = element.role() ?? ""
         let title = element.title()
         let desc = element.descriptionText()
-        let valueRaw = element.value()
+        let subrole = element.subrole()
+        let isPassword = subrole == "AXSecureTextField"
+        let valueRaw = isPassword ? nil : element.value()
         let value: String? = {
+            if isPassword { return "[REDACTED]" }
             if let s = valueRaw as? String { return s }
             if let n = valueRaw as? NSNumber { return n.stringValue }
             return nil
         }()
-        let subrole = element.subrole()
         let identifier = element.identifier()
         let enabled = element.isEnabled() ?? true
 
@@ -715,6 +775,7 @@ public final class ElementDetectionService: @unchecked Sendable {
                 bounds: bounds,
                 isEnabled: enabled,
                 isActionable: isActionable,
+                isPassword: isPassword ? true : nil,
                 parentId: parentId,
                 axPath: axPath
             ))
@@ -775,6 +836,36 @@ public final class ElementDetectionService: @unchecked Sendable {
                 if let found = findWebArea(child, maxDepth: maxDepth, depth: depth + 1, budget: budget) {
                     return found
                 }
+            }
+        }
+        return nil
+    }
+
+    private static func resolveOwnerPid(forWindowId windowId: CGWindowID) -> pid_t? {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            if let num = info[kCGWindowNumber as String] as? NSNumber, CGWindowID(num.uint32Value) == windowId,
+               let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber {
+                return pid_t(pidNum.int32Value)
+            }
+        }
+        return nil
+    }
+
+    private static func findWindowElement(in appAX: AXUIElement, windowId: CGWindowID) -> (AXUIElement, Int)? {
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appAX, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return nil
+        }
+        for (idx, child) in children.enumerated() {
+            var widRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(child, "_AXWindowID" as CFString, &widRef) == .success,
+               let wid = widRef as? NSNumber,
+               CGWindowID(wid.uint32Value) == windowId {
+                return (child, idx)
             }
         }
         return nil

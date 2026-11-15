@@ -48,7 +48,7 @@ async function handleDescribeScreen(client, args) {
             source: el.id?.startsWith('vis_') ? 'vis' : el.id?.startsWith('cdp_') ? 'cdp' : 'ax',
         }));
         const content = await embedAnnotatedScreenshot({
-            rawPath: detectResult.screenshotPath,
+            rawPath: detectResult.screenshotPath || '',
             annotatedPath: detectResult.annotatedPath || undefined,
             uiElements,
             applicationName: detectResult.applicationName || undefined,

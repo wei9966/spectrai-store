@@ -78,10 +78,15 @@ function parseBounds(value: unknown): Bounds | undefined {
 }
 
 function normalizePatterns(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
+  const items = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(/[;,]/).map(part => part.trim()).filter(Boolean)
+      : []
+  if (items.length === 0) return []
   const seen = new Set<string>()
   const patterns: string[] = []
-  for (const item of value) {
+  for (const item of items) {
     const pattern = asString(item)
     if (!pattern) continue
     const normalized = pattern.replace(/PatternIdentifiers\.|Pattern$/g, '')
@@ -115,6 +120,7 @@ export function inferElementCapability(input: {
   className?: string
   patterns?: string[]
   isEnabled?: boolean
+  isReadOnly?: boolean
   isFocusable?: boolean
   nativeWindowHandle?: number
   bounds?: Bounds
@@ -123,11 +129,12 @@ export function inferElementCapability(input: {
   const controlType = input.controlType || 'unknown'
   const patterns = input.patterns || []
   const isEnabled = input.isEnabled !== false
+  const isReadOnly = input.isReadOnly === true
   const hasHwnd = input.nativeWindowHandle != null && input.nativeWindowHandle !== 0
   const canInvoke = isEnabled && (hasPattern(patterns, 'Invoke') || hasPattern(patterns, 'Toggle') || hasPattern(patterns, 'SelectionItem') || hasPattern(patterns, 'ExpandCollapse'))
-  const canType = isEnabled && hasPattern(patterns, 'Value')
+  const canType = isEnabled && !isReadOnly && hasPattern(patterns, 'Value')
   const canWin32Invoke = isEnabled && hasHwnd && isLikelyWin32Invokable(controlType, input.className)
-  const canWin32Type = isEnabled && hasHwnd && isLikelyWin32Editable(controlType, input.className)
+  const canWin32Type = isEnabled && !isReadOnly && hasHwnd && isLikelyWin32Editable(controlType, input.className)
   const isLikelySelectable = /^(listitem|treeitem|tabitem|menuitem)$/i.test(controlType) || controlType.toLowerCase().includes('item')
   const supportedActions: WindowsActionKind[] = []
 
@@ -138,6 +145,7 @@ export function inferElementCapability(input: {
   if (hasPattern(patterns, 'ExpandCollapse')) supportedActions.push('expandCollapse')
   if (canType || canWin32Type) {
     supportedActions.push('setValue')
+    supportedActions.push('clear')
     supportedActions.push('type')
   }
   if (input.isFocusable || isEnabled) supportedActions.push('focus')
@@ -163,8 +171,17 @@ export function inferElementCapability(input: {
   }
 }
 
-export function mapUiaNode(rawValue: unknown, index = 0, path: number[] = [index], windowId?: string): ElementNode {
+export function mapUiaNode(
+  rawValue: unknown,
+  index = 0,
+  path?: number[],
+  windowId?: string,
+  inheritedRootHandle?: number,
+): ElementNode {
   const raw = asRecord(rawValue)
+  const walkerIndex = asNumber(raw.WalkerIndex ?? raw.walkerIndex)
+  const effectiveIndex = walkerIndex ?? index
+  const effectivePath = path ?? [effectiveIndex]
   const name = asString(raw.Name ?? raw.name)
   const automationId = asString(raw.AutomationId ?? raw.automationId)
   const className = asString(raw.ClassName ?? raw.className)
@@ -174,9 +191,21 @@ export function mapUiaNode(rawValue: unknown, index = 0, path: number[] = [index
   const controlType = normalizeControlType(controlTypeRaw)
   const processId = asNumber(raw.ProcessId ?? raw.processId)
   const nativeWindowHandle = asNumber(raw.NativeWindowHandle ?? raw.nativeWindowHandle ?? raw.Handle ?? raw.handle)
+  const rootWindowHandle = asNumber(raw.RootWindowHandle ?? raw.rootWindowHandle)
+    ?? inheritedRootHandle
+    ?? (effectivePath.length === 1 ? nativeWindowHandle : undefined)
+  const runtimeId = asString(raw.RuntimeId ?? raw.runtimeId)
+  const resolvedWindowId = windowId ?? (rootWindowHandle ? String(rootWindowHandle) : undefined)
   const bounds = parseBounds(raw.BoundingRectangle ?? raw.Rect ?? raw.Bounds ?? raw.bounds)
-  const value = asString(raw.Value ?? raw.value)
-  const text = asString(raw.Text ?? raw.text ?? value ?? name)
+  const isPassword = asBoolean(raw.IsPassword ?? raw.isPassword)
+  const isReadOnly = asBoolean(raw.IsReadOnly ?? raw.isReadOnly)
+  const rawValueText = asString(raw.Value ?? raw.value)
+  const value = isPassword ? '[REDACTED]' : rawValueText
+  const text = isPassword ? (name ?? '[REDACTED]') : asString(raw.Text ?? raw.text ?? value ?? name)
+  const { Children: _c1, children: _c2, ...rawWithoutChildren } = raw
+  const safeRaw = isPassword
+    ? { ...rawWithoutChildren, Value: '[REDACTED]', value: '[REDACTED]', Text: '[REDACTED]', text: '[REDACTED]' }
+    : rawWithoutChildren
   const patterns = normalizePatterns(raw.Patterns ?? raw.AvailablePatterns ?? raw.patterns)
   const source = (asString(raw.Source ?? raw.source)?.toLowerCase() as WindowsElementSource | undefined) || 'uia'
   const isEnabled = asBoolean(raw.IsEnabled ?? raw.isEnabled)
@@ -192,13 +221,18 @@ export function mapUiaNode(rawValue: unknown, index = 0, path: number[] = [index
     className,
     patterns,
     isEnabled,
+    isReadOnly,
     isFocusable,
     nativeWindowHandle,
     bounds,
   })
-  const id = `win:${processId ?? 0}:${path.join('.')}:${sanitizeIdPart(automationId || name || className || controlType)}`
+  const id = `win:${processId ?? 0}:${effectivePath.join('.')}:${sanitizeIdPart(automationId || name || className || controlType)}`
   const childValues = Array.isArray(raw.Children ?? raw.children) ? raw.Children ?? raw.children : []
-  const children = (childValues as unknown[]).map((child, childIndex) => mapUiaNode(child, childIndex, [...path, childIndex], windowId))
+  const children = (childValues as unknown[]).map((child, childIndex) => {
+    const childRaw = asRecord(child)
+    const childIdx = asNumber(childRaw.WalkerIndex ?? childRaw.walkerIndex) ?? childIndex
+    return mapUiaNode(child, childIdx, [...effectivePath, childIdx], resolvedWindowId, rootWindowHandle)
+  })
 
   return {
     id,
@@ -216,13 +250,17 @@ export function mapUiaNode(rawValue: unknown, index = 0, path: number[] = [index
     helpText,
     processId,
     nativeWindowHandle,
-    windowId,
+    rootWindowHandle,
+    runtimeId,
+    windowId: resolvedWindowId,
     bounds,
-    path,
-    depth: Math.max(0, path.length - 1),
-    index,
+    path: effectivePath,
+    depth: Math.max(0, effectivePath.length - 1),
+    index: effectiveIndex,
     isEnabled,
     isOffscreen,
+    isPassword,
+    isReadOnly,
     isFocusable,
     hasKeyboardFocus,
     isSelected,
@@ -232,13 +270,15 @@ export function mapUiaNode(rawValue: unknown, index = 0, path: number[] = [index
     supportedActions: capabilities.supportedActions,
     capabilities,
     children,
-    raw,
+    raw: safeRaw,
   }
 }
 
-export function mapUiaTree(rawValue: unknown, windowId?: string): ElementNode[] {
+export function mapUiaTree(rawValue: unknown, windowId?: string, basePath?: number[]): ElementNode[] {
   const rawNodes = Array.isArray(rawValue) ? rawValue : [rawValue]
-  return rawNodes.filter(Boolean).map((node, index) => mapUiaNode(node, index, [index], windowId))
+  return rawNodes
+    .filter(Boolean)
+    .map((node, index) => mapUiaNode(node, index, basePath && basePath.length > 0 ? basePath : undefined, windowId))
 }
 
 export function flattenElements(nodes: ElementNode[]): ElementNode[] {
@@ -323,7 +363,6 @@ export function canUseActionInBackground(element: ElementNode, action: WindowsAc
   if (action === 'invoke' || action === 'click' || action === 'toggle' || action === 'select' || action === 'expandCollapse') {
     return element.capabilities.backgroundInvoke
   }
-  if (action === 'setValue' || action === 'type') return element.capabilities.backgroundType
-  if (action === 'focus') return true
+  if (action === 'setValue' || action === 'clear' || action === 'type') return element.capabilities.backgroundType
   return false
 }

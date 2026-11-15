@@ -4,12 +4,13 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { registerTool, listTools, callTool } from './tools/registry.js';
 import { registerDesktopTools } from './tools/desktop-tools.js';
+import { registerSemanticDesktopTools } from './tools/semantic-desktop-tools.js';
 import { registerShellTools } from './tools/shell-tools.js';
 import { registerFileTools } from './tools/file-tools.js';
 import { registerBrowserComputerUseTools } from './computer-use/providers/browser/index.js';
 import { shell } from './helpers/PersistentShell.js';
 import { contextFromMeta, runWithToolCallContext } from './tools/call-context.js';
-const server = new Server({ name: 'spectrai-claw', version: '0.1.0' }, { capabilities: { tools: {} } });
+const server = new Server({ name: 'spectrai-claw', version: '0.5.2' }, { capabilities: { tools: {} } });
 // Register built-in ping tool for connectivity verification
 registerTool('ping', 'Connectivity check — returns pong', {
     type: 'object',
@@ -28,6 +29,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function main() {
     // Register all tool modules (desktop tools is async for cross-platform dynamic import)
     await registerDesktopTools();
+    registerSemanticDesktopTools();
     registerShellTools();
     registerFileTools();
     registerBrowserComputerUseTools();

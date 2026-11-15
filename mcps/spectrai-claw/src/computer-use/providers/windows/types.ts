@@ -34,6 +34,7 @@ export type WindowsActionKind =
   | 'click'
   | 'clickFallback'
   | 'setValue'
+  | 'clear'
   | 'type'
   | 'select'
   | 'focus'
@@ -67,6 +68,8 @@ export interface ElementNode {
   helpText?: string
   processId?: number
   nativeWindowHandle?: number
+  rootWindowHandle?: number
+  runtimeId?: string
   windowId?: string
   bounds?: Bounds
   path: number[]
@@ -74,6 +77,8 @@ export interface ElementNode {
   index: number
   isEnabled?: boolean
   isOffscreen?: boolean
+  isPassword?: boolean
+  isReadOnly?: boolean
   isFocusable?: boolean
   hasKeyboardFocus?: boolean
   isSelected?: boolean
@@ -111,6 +116,9 @@ export interface ReadTreeOptions {
   depth?: number
   maxDepth?: number
   maxNodes?: number
+  strictTarget?: boolean
+  rootPath?: number[]
+  timeoutMs?: number
 }
 
 export type ElementTreeResult = ElementNode[] & {
@@ -180,6 +188,11 @@ export type FailureCode =
   | 'vision_fallback_needed'
   | 'capability'
   | 'not_found'
+  | 'stale_ref'
+  | 'window_gone'
+  | 'window_minimized'
+  | 'ambiguous_target'
+  | 'permission_denied'
   | 'invalid_selector'
   | 'execution_failed'
   | 'verification_failed'
@@ -196,6 +209,7 @@ export interface VerificationResult {
   passed: boolean
   method: string
   reason?: string
+  unobserved?: boolean
   selected?: boolean
   expectedValue?: string
   actualValue?: string
@@ -203,11 +217,21 @@ export interface VerificationResult {
   after?: ElementNode
 }
 
+export interface ForegroundObservation {
+  handle: number
+  processId: number
+  title?: string
+}
+
 export interface ActionResult {
   ok: boolean
   action: WindowsActionKind
   method?: string
   message?: string
+  requiresForeground?: boolean
+  foregroundChanged?: boolean
+  foregroundBefore?: ForegroundObservation
+  foregroundAfter?: ForegroundObservation
   element?: ElementNode
   target?: ElementNode
   verification?: VerificationResult
@@ -225,6 +249,8 @@ export interface ExecuteActionOptions {
   keys?: string[]
   allowFallback?: boolean
   requireBackground?: boolean
+  strictRef?: boolean
+  allowForegroundFocus?: boolean
   verify?: boolean
   treeOptions?: ReadTreeOptions
 }

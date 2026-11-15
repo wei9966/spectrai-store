@@ -206,16 +206,18 @@ public struct DetectedElement: Codable, Equatable, Sendable {
     public let bounds: Bounds
     public let isEnabled: Bool
     public let isActionable: Bool
+    public let isPassword: Bool?
     public let parentId: String?
     /// Child-index path from AXUIElementCreateApplication(pid) to this element.
     /// Present only for AX-sourced elements; Vision/CDP entries keep nil for protocol compatibility.
     public let axPath: [Int]?
 
-    public init(id: String, role: String, subrole: String? = nil, label: String, title: String? = nil, value: String? = nil, description: String? = nil, identifier: String? = nil, keyboardShortcut: String? = nil, bounds: Bounds, isEnabled: Bool, isActionable: Bool, parentId: String? = nil, axPath: [Int]? = nil) {
+    public init(id: String, role: String, subrole: String? = nil, label: String, title: String? = nil, value: String? = nil, description: String? = nil, identifier: String? = nil, keyboardShortcut: String? = nil, bounds: Bounds, isEnabled: Bool, isActionable: Bool, isPassword: Bool? = nil, parentId: String? = nil, axPath: [Int]? = nil) {
         self.id = id; self.role = role; self.subrole = subrole; self.label = label
         self.title = title; self.value = value; self.description = description
         self.identifier = identifier; self.keyboardShortcut = keyboardShortcut
         self.bounds = bounds; self.isEnabled = isEnabled; self.isActionable = isActionable
+        self.isPassword = isPassword
         self.parentId = parentId; self.axPath = axPath
     }
 }
@@ -288,6 +290,11 @@ public struct DetectElementsParams: Codable, Sendable {
     /// Detection mode: "auto", "ax_only", "ax_plus_vision", "ax_plus_cdp", "cdp_only", "vision_only".
     /// Defaults to "auto" when nil.
     public let mode: String?
+    /// When true, skips screen capture and annotated screenshot rendering (AX-only text snapshot).
+    public let skipCapture: Bool?
+    /// Optional parent snapshotId + elementId to restrict traversal to a single subtree.
+    public let rootSnapshotId: String?
+    public let rootElementId: String?
 }
 public struct DetectElementsResult: Codable, Sendable {
     public let snapshotId: String
@@ -334,6 +341,7 @@ public struct ClickParams: Codable, Sendable {
     public let button: String
     public let clickCount: Int
     public let modifiers: [String]
+    public let strictBackground: Bool?
 }
 public struct ClickResult: Codable, Sendable {
     public let clickedAt: ClickPoint
@@ -352,6 +360,7 @@ public struct TypeParams: Codable, Sendable {
     public let delayMsPerChar: Int?
     public let snapshotId: String?
     public let elementId: String?
+    public let strictBackground: Bool?
 }
 public struct TypeResult: Codable, Sendable {
     public let typedChars: Int
