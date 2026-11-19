@@ -14,8 +14,17 @@ const LOCATOR_FIELD_KEYS = [
 function nonEmptyString(value) {
     return typeof value === 'string' && value.trim().length > 0;
 }
-/** Agent 常传 {type,value}/{kind,value}；内部只认扁平 css|xpath|text|... */
+/** Agent 常传字符串或 {type,value}/{kind,value}；内部只认扁平 css|xpath|text|... */
 export function normalizeBrowserSelector(input) {
+    if (typeof input === 'string') {
+        const trimmed = input.trim();
+        if (!trimmed)
+            return {};
+        // CSS selectors never start with '/' or '('; treat those as XPath and everything else as CSS.
+        return trimmed.startsWith('/') || trimmed.startsWith('(')
+            ? { xpath: trimmed }
+            : { css: trimmed };
+    }
     if (input == null || typeof input !== 'object' || Array.isArray(input))
         return undefined;
     const raw = { ...input };
@@ -70,6 +79,8 @@ export function normalizeBrowserSelector(input) {
     return out;
 }
 export function hasSpecificLocatorIntent(input) {
+    if (typeof input === 'string')
+        return input.trim().length > 0;
     if (input == null || typeof input !== 'object' || Array.isArray(input))
         return false;
     const raw = input;
@@ -88,6 +99,8 @@ export function hasSpecificLocatorIntent(input) {
     return false;
 }
 export function hasResolvedLocatorFields(selector) {
+    if (typeof selector === 'string')
+        return nonEmptyString(selector);
     if (!selector || typeof selector !== 'object')
         return false;
     const s = selector;

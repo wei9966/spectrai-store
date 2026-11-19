@@ -71,6 +71,18 @@ test('find empty/blank selector refuses DEFAULT listing', () => {
         assert.doesNotMatch(expression, /else if \(selector\?\.css\) \{\s*candidates = Array\.from\(doc\.querySelectorAll\(selector\.css\)\)/);
     }
 });
+test('normalizeBrowserSelector maps string selectors to css or xpath', () => {
+    assert.deepEqual(normalizeBrowserSelector("a[href*='issues']"), {
+        css: "a[href*='issues']",
+    });
+    assert.deepEqual(normalizeBrowserSelector("  //a[contains(@href,'issues')]  "), {
+        xpath: "//a[contains(@href,'issues')]",
+    });
+    assert.deepEqual(normalizeBrowserSelector('(//button)[2]'), {
+        xpath: '(//button)[2]',
+    });
+    assert.deepEqual(normalizeBrowserSelector('   '), {});
+});
 test('snapshot without selector still allows DEFAULT listing', () => {
     const expression = buildDomSnapshotExpression(undefined, 20);
     assert.match(expression, /__spectraiTask === 'snapshot'/);

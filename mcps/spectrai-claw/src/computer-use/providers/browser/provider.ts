@@ -4,6 +4,7 @@ import { resolve as resolvePath } from 'node:path'
 import { CdpError, CdpHttpClient, CdpSession } from './cdp-client.js'
 import { buildActionExpression, buildDomSnapshotExpression, buildElementStateExpression, buildFindElementExpression } from './dom-scripts.js'
 import { ensureDebugBrowser } from './ensure-debug-browser.js'
+import { normalizeBrowserSelector } from './selector-normalize.js'
 import type {
   BrowserAction,
   BrowserActionFailure,
@@ -54,6 +55,8 @@ interface RawDomSnapshotPayload {
 
 interface RawFindPayload {
   element: BrowserElement | null
+  matchCount?: number
+  matchedIndex?: number
   warnings?: string[]
 }
 
@@ -62,6 +65,8 @@ interface RawActionPayload {
   before?: BrowserElementState
   after?: BrowserElementState
   element?: BrowserElement | null
+  matchCount?: number
+  matchedIndex?: number
   method?: BrowserActionResult['method']
   warnings?: string[]
   failure?: BrowserActionFailure
@@ -97,10 +102,11 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }))
   }
 
-  async readDomSnapshot(selector?: BrowserSelector, maxElements = 200, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot> {
-    const resolvedTarget = await this.resolveTarget(target ?? selector)
-    const payload = await this.evaluate<RawDomSnapshotPayload>(resolvedTarget, buildDomSnapshotExpression(selector, maxElements))
-    const elements = (payload.elements ?? []).map((element) => this.withTargetMetadata(element, resolvedTarget, selector))
+  async readDomSnapshot(selector?: BrowserSelector | string, maxElements = 200, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot> {
+    const normalizedSelector = selector !== undefined ? normalizeBrowserSelector(selector) : undefined
+    const resolvedTarget = await this.resolveTarget(target ?? normalizedSelector)
+    const payload = await this.evaluate<RawDomSnapshotPayload>(resolvedTarget, buildDomSnapshotExpression(normalizedSelector, maxElements))
+    const elements = (payload.elements ?? []).map((element) => this.withTargetMetadata(element, resolvedTarget, normalizedSelector))
 
     return {
       provider: 'browser',
@@ -121,10 +127,29 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }
   }
 
-  async findElement(selector: BrowserSelector, target?: BrowserTargetQuery): Promise<BrowserElement | null> {
-    const resolvedTarget = await this.resolveTarget(target ?? selector)
-    const payload = await this.evaluate<RawFindPayload>(resolvedTarget, buildFindElementExpression(selector))
-    return payload.element ? this.withTargetMetadata(payload.element, resolvedTarget, selector) : null
+  async findElementWithReceipt(
+    selector: BrowserSelector | string,
+    target?: BrowserTargetQuery,
+  ): Promise<{ element: BrowserElement | null; matchCount: number; matchedIndex: number; warnings: string[] }> {
+    const normalizedSelector = normalizeBrowserSelector(selector) ?? {}
+    const resolvedTarget = await this.resolveTarget(target ?? normalizedSelector)
+    const payload = await this.evaluate<RawFindPayload>(resolvedTarget, buildFindElementExpression(normalizedSelector))
+    const matchCount = typeof payload.matchCount === 'number' ? payload.matchCount : payload.element ? 1 : 0
+    const matchedIndex = typeof payload.matchedIndex === 'number' ? payload.matchedIndex : 0
+    const warnings = Array.isArray(payload.warnings) ? payload.warnings : []
+    const element = payload.element
+      ? this.withTargetMetadata(payload.element, resolvedTarget, normalizedSelector, {
+          ...(typeof payload.matchCount === 'number' ? { matchCount: payload.matchCount } : {}),
+          ...(typeof payload.matchedIndex === 'number' ? { matchedIndex: payload.matchedIndex } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
+        })
+      : null
+    return { element, matchCount, matchedIndex, warnings }
+  }
+
+  async findElement(selector: BrowserSelector | string, target?: BrowserTargetQuery): Promise<BrowserElement | null> {
+    const result = await this.findElementWithReceipt(selector, target)
+    return result.element
   }
 
   async executeAction(action: BrowserAction, target?: BrowserTargetQuery): Promise<BrowserActionResult> {
@@ -159,7 +184,10 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }
     const targetElement = raw.element ? this.withTargetMetadata(raw.element, resolvedTarget, actionWithSelector.selector) : actionWithSelector.element
     const beforeState = raw.before ?? before
-    const verified = await this.verifyAction(resolvedTarget, actionWithSelector, beforeState, raw.after)
+    const verified =
+      raw.ok === true
+        ? await this.verifyAction(resolvedTarget, actionWithSelector, beforeState, raw.after)
+        : { ok: false, status: 'not_requested' as const, checks: [], after: raw.after }
     const { after: verifiedAfter, ...verification } = verified
     const afterState = verifiedAfter ?? raw.after
     const warnings = raw.warnings ?? []
@@ -186,6 +214,8 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
       action: actionWithSelector.type,
       method: raw.method ?? 'dom',
       target: targetElement ?? undefined,
+      ...(typeof raw.matchCount === 'number' ? { matchCount: raw.matchCount } : {}),
+      ...(typeof raw.matchedIndex === 'number' ? { matchedIndex: raw.matchedIndex } : {}),
       before: beforeState,
       after: afterState,
       verification,
@@ -922,10 +952,11 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
       throw new CdpError('no_page_targets', 'No CDP page targets were found. Start Chrome/Edge with --remote-debugging-port=9222.')
     }
 
-    const queryTargetId = query && 'targetId' in query ? query.targetId : undefined
-    const queryWebSocketDebuggerUrl = query && 'webSocketDebuggerUrl' in query ? query.webSocketDebuggerUrl : undefined
-    const queryUrlIncludes = query?.urlIncludes
-    const queryTitleIncludes = query?.titleIncludes
+    const queryObj = query && typeof query === 'object' ? query : undefined
+    const queryTargetId = queryObj && 'targetId' in queryObj ? queryObj.targetId : undefined
+    const queryWebSocketDebuggerUrl = queryObj && 'webSocketDebuggerUrl' in queryObj ? queryObj.webSocketDebuggerUrl : undefined
+    const queryUrlIncludes = queryObj?.urlIncludes
+    const queryTitleIncludes = queryObj?.titleIncludes
 
     const matches = (target: BrowserTarget) => {
       if (!target.webSocketDebuggerUrl) return false
@@ -989,18 +1020,24 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }
   }
 
-  private withTargetMetadata(element: BrowserElement, target: BrowserTarget, selector?: BrowserSelector): BrowserElement {
+  private withTargetMetadata(
+    element: BrowserElement,
+    target: BrowserTarget,
+    selector?: BrowserSelector,
+    extraMeta?: Partial<Pick<BrowserElement['metadata'], 'matchCount' | 'matchedIndex' | 'warnings'>>,
+  ): BrowserElement {
     return {
       ...element,
       metadata: {
         ...element.metadata,
         targetId: target.targetId,
         selector: selector ?? element.metadata.selector,
+        ...(extraMeta ?? {}),
       },
     }
   }
 
-  private async safeElementState(target: BrowserTarget, selector?: BrowserSelector): Promise<BrowserElementState | undefined> {
+  private async safeElementState(target: BrowserTarget, selector?: BrowserSelector | string): Promise<BrowserElementState | undefined> {
     try {
       return await this.evaluate<BrowserElementState>(target, buildElementStateExpression(selector))
     } catch {
@@ -1165,6 +1202,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     if (!failure) return undefined
     // Page-level navigation never gets better through screenshots + HID.
     if (['navigate', 'reload', 'back', 'forward'].includes(action.type) && failure.code === 'verification_failed') return undefined
+    if (failure.code === 'element_not_clickable') return undefined
     if (failure.code === 'cdp_unavailable' || failure.code === 'target_not_found') {
       return { provider: 'playwright', action: action.type, reason: 'Attach Playwright to the same CDP endpoint or start the browser with --remote-debugging-port.' }
     }
@@ -1269,25 +1307,30 @@ function pickUrl(...candidates: unknown[]): string | undefined {
 
 function coerceBrowserAction(action: BrowserAction): BrowserAction {
   const raw = action as BrowserAction & Record<string, unknown>
-  const url = pickUrl(raw.url, raw.value, raw.text, raw.selector?.url)
+  const normalizedSelector =
+    raw.selector !== undefined && raw.selector !== null
+      ? normalizeBrowserSelector(raw.selector as BrowserSelector | string | Record<string, unknown>)
+      : undefined
+  const base: BrowserAction = normalizedSelector !== undefined ? { ...action, selector: normalizedSelector } : action
+  const url = pickUrl(raw.url, raw.value, raw.text, normalizedSelector?.url)
   const typeRaw = typeof raw.type === 'string' ? raw.type.trim() : ''
   const typeKey = typeRaw.toLowerCase()
   if (typeRaw && RELOAD_ALIASES.has(typeKey)) {
-    return { ...action, type: 'reload' }
+    return { ...base, type: 'reload' }
   }
   if (typeRaw && BACK_ALIASES.has(typeKey)) {
-    return { ...action, type: 'back' }
+    return { ...base, type: 'back' }
   }
   if (typeRaw && FORWARD_ALIASES.has(typeKey)) {
-    return { ...action, type: 'forward' }
+    return { ...base, type: 'forward' }
   }
   if (typeRaw && NAVIGATE_ALIASES.has(typeKey)) {
-    return { ...action, type: 'navigate', ...(url ? { url } : {}) }
+    return { ...base, type: 'navigate', ...(url ? { url } : {}) }
   }
   if (!typeRaw && url) {
-    return { ...action, type: 'navigate', url }
+    return { ...base, type: 'navigate', url }
   }
-  return url ? { ...action, url } : action
+  return url ? { ...base, url } : base
 }
 
 function normalizeNavigateUrl(raw?: string): { ok: true; url: string } | { ok: false; message: string } {

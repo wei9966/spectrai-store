@@ -71,6 +71,9 @@ export interface BrowserDomMetadata {
     clickable: boolean;
     source: 'dom' | 'cdp';
     score?: number;
+    matchCount?: number;
+    matchedIndex?: number;
+    warnings?: string[];
 }
 export interface BrowserElement {
     id: string;
@@ -207,6 +210,7 @@ export interface BrowserAction {
     };
     verify?: BrowserActionVerification;
     timeoutMs?: number;
+    allowHidden?: boolean;
 }
 export interface BrowserElementState {
     url: string;
@@ -237,7 +241,7 @@ export interface BrowserFallbackSuggestion {
     reason: string;
 }
 export interface BrowserActionFailure {
-    code: 'target_not_found' | 'element_not_found' | 'cdp_unavailable' | 'unsupported_action' | 'verification_failed' | 'permission_required' | 'cross_origin_frame' | 'invalid_arguments' | 'internal_error';
+    code: 'target_not_found' | 'element_not_found' | 'element_not_clickable' | 'cdp_unavailable' | 'unsupported_action' | 'verification_failed' | 'permission_required' | 'cross_origin_frame' | 'invalid_arguments' | 'internal_error';
     message: string;
     details?: Record<string, unknown>;
 }
@@ -258,6 +262,8 @@ export interface BrowserActionResult {
     action: BrowserActionType;
     method: 'dom' | 'cdp-input' | 'cdp-dom' | 'not-supported';
     target?: BrowserElement;
+    matchCount?: number;
+    matchedIndex?: number;
     before?: BrowserElementState;
     after?: BrowserElementState;
     verification?: BrowserActionVerificationResult;
