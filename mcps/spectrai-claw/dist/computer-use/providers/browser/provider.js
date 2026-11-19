@@ -1178,7 +1178,8 @@ function coerceBrowserAction(action) {
     const normalizedSelector = raw.selector !== undefined && raw.selector !== null
         ? normalizeBrowserSelector(raw.selector)
         : undefined;
-    const base = normalizedSelector !== undefined ? { ...action, selector: normalizedSelector } : action;
+    const { selector: _rawSelector, ...rest } = action;
+    const base = normalizedSelector !== undefined ? { ...rest, selector: normalizedSelector } : rest;
     const url = pickUrl(raw.url, raw.value, raw.text, normalizedSelector?.url);
     const typeRaw = typeof raw.type === 'string' ? raw.type.trim() : '';
     const typeKey = typeRaw.toLowerCase();

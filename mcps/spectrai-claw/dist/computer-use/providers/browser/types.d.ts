@@ -189,7 +189,8 @@ export interface BrowserActionVerification {
 }
 export interface BrowserAction {
     type: BrowserActionType;
-    selector?: BrowserSelector;
+    /** 字符串按 CSS（/ 或 ( 开头按 XPath）归一 */
+    selector?: BrowserSelector | string;
     element?: BrowserElement;
     /** 打开网页用：navigate + url。不要去点地址栏。 */
     url?: string;
@@ -300,8 +301,8 @@ export interface BrowserCapabilityReport {
 export interface BrowserComputerUseProvider {
     listTargets(): Promise<BrowserTarget[]>;
     listWindows(): Promise<BrowserWindow[]>;
-    readDomSnapshot(selector?: BrowserSelector, maxElements?: number, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot>;
-    findElement(selector: BrowserSelector, target?: BrowserTargetQuery): Promise<BrowserElement | null>;
+    readDomSnapshot(selector?: BrowserSelector | string, maxElements?: number, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot>;
+    findElement(selector: BrowserSelector | string, target?: BrowserTargetQuery): Promise<BrowserElement | null>;
     executeAction(action: BrowserAction, target?: BrowserTargetQuery): Promise<BrowserActionResult>;
     captureScreenshot(options?: BrowserScreenshotOptions, target?: BrowserTargetQuery): Promise<BrowserScreenshotResult>;
     waitForPage(options?: BrowserWaitForPageOptions, target?: BrowserTargetQuery): Promise<BrowserWaitForPageResult>;

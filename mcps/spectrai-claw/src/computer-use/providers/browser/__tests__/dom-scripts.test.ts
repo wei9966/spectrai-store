@@ -103,6 +103,16 @@ class MockElement {
     return this.attributesMap.has(name)
   }
 
+  /** 只模拟 :disabled（含 fieldset[disabled] 连带禁用），够判定用 */
+  matches(selector: string): boolean {
+    if (selector !== ':disabled') return false
+    if (this.hasAttribute('disabled')) return true
+    for (let p = this.parentElement; p; p = p.parentElement) {
+      if (p.tagName.toLowerCase() === 'fieldset' && p.hasAttribute('disabled')) return true
+    }
+    return false
+  }
+
   contains(other: unknown): boolean {
     if (other === this) return true
     for (const child of this.children) {
@@ -297,7 +307,7 @@ test('string CSS selector works across find, action, state, and snapshot', () =>
 
   const clickRes = evalInMockDom(
     doc,
-    buildActionExpression({ type: 'click', selector: "a[href*='issues']" as never }),
+    buildActionExpression({ type: 'click', selector: "a[href*='issues']" }),
   )
   assert.equal(clickRes.ok, true)
   assert.equal(clickRes.matchCount, 1)
@@ -314,7 +324,7 @@ test('string XPath selector starting with / or ( works in find and click', () =>
   assert.equal(findRes.element?.text, 'Submit')
   assert.equal(findRes.matchCount, 1)
 
-  const clickRes = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: "//button[text()='Submit']" as never }))
+  const clickRes = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: "//button[text()='Submit']" }))
   assert.equal(clickRes.ok, true)
   assert.equal(btn.clickedCount, 1)
 })
@@ -371,25 +381,25 @@ test('click rejects 1x1, display:none, visibility:hidden, and opacity:0 elements
     new MockElement('button', { id: 'op', style: { opacity: '0' }, rect: { left: 10, top: 90, width: 80, height: 30 } }),
   )
 
-  const res1x1 = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#skip' as never }))
+  const res1x1 = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#skip' }))
   assert.equal(res1x1.ok, false)
   assert.equal(res1x1.failure.code, 'element_not_clickable')
   assert.match(res1x1.failure.message, /size 1x1/)
   assert.equal(skip.clickedCount, 0)
 
-  const resDisp = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#disp' as never }))
+  const resDisp = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#disp' }))
   assert.equal(resDisp.ok, false)
   assert.equal(resDisp.failure.code, 'element_not_clickable')
   assert.match(resDisp.failure.message, /display:none/)
   assert.equal(hiddenDisplay.clickedCount, 0)
 
-  const resVis = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#vis' as never }))
+  const resVis = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#vis' }))
   assert.equal(resVis.ok, false)
   assert.equal(resVis.failure.code, 'element_not_clickable')
   assert.match(resVis.failure.message, /visibility:hidden/)
   assert.equal(hiddenVis.clickedCount, 0)
 
-  const resOp = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#op' as never }))
+  const resOp = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#op' }))
   assert.equal(resOp.ok, false)
   assert.equal(resOp.failure.code, 'element_not_clickable')
   assert.match(resOp.failure.message, /opacity:0/)
@@ -413,7 +423,7 @@ test('click rejects element covered by overlay and reports covering element desc
     }),
   )
 
-  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#save-btn' as never }))
+  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#save-btn' }))
   assert.equal(res.ok, false)
   assert.equal(res.failure.code, 'element_not_clickable')
   assert.match(res.failure.message, /covered by <div\.modal-overlay>/)
@@ -434,7 +444,7 @@ test('click succeeds when elementFromPoint hits a descendant inside target butto
   })
   doc.addElement(labelSpan, btn)
 
-  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#ok-btn' as never }))
+  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#ok-btn' }))
   assert.equal(res.ok, true)
   assert.equal(btn.clickedCount, 1)
 })
@@ -485,7 +495,7 @@ test('offscreen element scrolls into view before elementFromPoint check and succ
     }),
   )
 
-  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#footer-btn' as never }))
+  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#footer-btn' }))
   assert.equal(res.ok, true)
   assert.equal(footerBtn.scrollIntoViewCount, 1)
   assert.equal(footerBtn.clickedCount, 1)
@@ -495,7 +505,7 @@ test('element_not_found message includes normalized selector (and out-of-range i
   const doc = new MockDocument()
   doc.addElement(new MockElement('a', { attrs: { href: '/only' }, text: 'Only', rect: { left: 10, top: 10, width: 60, height: 24 } }))
 
-  const missing = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: "a[href*='issues']" as never }))
+  const missing = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: "a[href*='issues']" }))
   assert.equal(missing.ok, false)
   assert.equal(missing.failure.code, 'element_not_found')
   assert.equal(missing.matchCount, 0)
@@ -524,7 +534,63 @@ test('click hit-test scrolls instantly so smooth-scroll pages are not misjudged 
       },
     }),
   )
-  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#far-btn' as never }))
+  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#far-btn' }))
   assert.equal(res.ok, true, JSON.stringify(res.failure))
   assert.equal(far.clickedCount, 1)
+})
+
+test('click rejects disabled controls, including ones disabled by a fieldset', () => {
+  const doc = new MockDocument()
+  const btn = doc.addElement(new MockElement('button', { attrs: { id: 'dis', disabled: '' }, text: 'Save', rect: { left: 10, top: 10, width: 80, height: 30 } }))
+  const fs = doc.addElement(new MockElement('fieldset', { attrs: { disabled: '' }, rect: { left: 0, top: 100, width: 300, height: 100 } }))
+  const inner = doc.addElement(new MockElement('button', { attrs: { id: 'inner' }, text: 'Go', rect: { left: 10, top: 120, width: 80, height: 30 } }), fs)
+  for (const [sel, el] of [['#dis', btn], ['#inner', inner]] as const) {
+    const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: sel }))
+    assert.equal(res.ok, false, sel + ' ' + JSON.stringify({ el: res.element?.tagName, w: res.warnings, f: res.failure }))
+    assert.equal(res.failure.code, 'element_not_clickable')
+    assert.match(res.failure.message, /disabled/)
+    assert.equal(el.clickedCount, 0)
+  }
+})
+
+test('click rejects a control inside an opacity:0 ancestor', () => {
+  const doc = new MockDocument()
+  const wrap = doc.addElement(new MockElement('div', { attrs: { id: 'wrap' }, style: { opacity: '0' }, rect: { left: 0, top: 0, width: 300, height: 100 } }))
+  const btn = doc.addElement(new MockElement('button', { attrs: { id: 'ghost' }, text: 'Ghost', rect: { left: 10, top: 10, width: 80, height: 30 } }), wrap)
+  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '#ghost' }))
+  assert.equal(res.ok, false)
+  assert.match(res.failure.message, /opacity:0 on ancestor <div#wrap>/)
+  assert.equal(btn.clickedCount, 0)
+})
+
+test('fractional or negative index is rejected instead of rounding to another element', () => {
+  const doc = new MockDocument()
+  const a = doc.addElement(new MockElement('button', { attrs: { class: 'row' }, text: 'A', rect: { left: 10, top: 10, width: 80, height: 30 } }))
+  doc.addElement(new MockElement('button', { attrs: { class: 'row' }, text: 'B', rect: { left: 10, top: 50, width: 80, height: 30 } }))
+  for (const index of [0.9, -1]) {
+    const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: { css: '.row', index } }))
+    assert.equal(res.ok, false)
+    assert.equal(res.failure.code, 'element_not_found')
+    assert.match(res.failure.message, /non-negative integer/)
+  }
+  assert.equal(a.clickedCount, 0)
+})
+
+test('action receipt reports the element actually clicked even if the click removes it', () => {
+  const doc = new MockDocument()
+  const first = doc.addElement(new MockElement('button', { attrs: { class: 'del' }, text: 'Row 1', rect: { left: 10, top: 10, width: 80, height: 30 } }))
+  doc.addElement(new MockElement('button', { attrs: { class: 'del' }, text: 'Row 2', rect: { left: 10, top: 50, width: 80, height: 30 } }))
+  first.click = function (this: MockElement) {
+    this.clickedCount += 1
+    // 模拟「点删除，这一行从 DOM 消失」
+    const parent = this.parentElement
+    if (parent) parent.children.splice(parent.children.indexOf(this), 1)
+    const all = (doc as unknown as { allElements: MockElement[] }).allElements
+    all.splice(all.indexOf(this), 1)
+    this.parentElement = null
+  }
+  const res = evalInMockDom(doc, buildActionExpression({ type: 'click', selector: '.del' }))
+  assert.equal(res.ok, true)
+  assert.equal(res.element.text, 'Row 1')
+  assert.equal(res.matchCount, 2)
 })

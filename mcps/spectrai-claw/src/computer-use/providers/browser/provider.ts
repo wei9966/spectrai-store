@@ -625,7 +625,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }
   }
 
-  private async navigateUrl(action: BrowserAction, targetQuery?: BrowserTargetQuery): Promise<BrowserActionResult> {
+  private async navigateUrl(action: ResolvedBrowserAction, targetQuery?: BrowserTargetQuery): Promise<BrowserActionResult> {
     const parsed = normalizeNavigateUrl(action.url)
     if (!parsed.ok) {
       return {
@@ -728,7 +728,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     return await this.waitForTargetLoad(target, url, timeoutMs, target.url)
   }
 
-  private async reloadPage(action: BrowserAction, targetQuery?: BrowserTargetQuery): Promise<BrowserActionResult> {
+  private async reloadPage(action: ResolvedBrowserAction, targetQuery?: BrowserTargetQuery): Promise<BrowserActionResult> {
     const timeoutMs = Math.max(action.timeoutMs ?? 0, this.defaultTimeoutMs)
     try {
       const target = await this.resolveTarget(targetQuery ?? action.selector)
@@ -775,7 +775,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }
   }
 
-  private async navigateHistory(action: BrowserAction, targetQuery?: BrowserTargetQuery): Promise<BrowserActionResult> {
+  private async navigateHistory(action: ResolvedBrowserAction, targetQuery?: BrowserTargetQuery): Promise<BrowserActionResult> {
     const direction = action.type === 'back' ? 'back' : 'forward'
     const timeoutMs = Math.max(action.timeoutMs ?? 0, this.defaultTimeoutMs)
     try {
@@ -927,7 +927,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     return targets
   }
 
-  private async normalizeAction(action: BrowserAction, target: BrowserTarget): Promise<BrowserAction> {
+  private async normalizeAction(action: ResolvedBrowserAction, target: BrowserTarget): Promise<ResolvedBrowserAction> {
     if (action.selector || action.element) {
       return action
     }
@@ -1047,7 +1047,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
 
   private async verifyAction(
     target: BrowserTarget,
-    action: BrowserAction,
+    action: ResolvedBrowserAction,
     before?: BrowserElementState,
     afterFromAction?: BrowserElementState,
   ): Promise<BrowserActionVerificationResult & { after?: BrowserElementState }> {
@@ -1156,7 +1156,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     }
   }
 
-  private defaultVerification(action: BrowserAction): BrowserActionVerification | undefined {
+  private defaultVerification(action: ResolvedBrowserAction): BrowserActionVerification | undefined {
     if (action.verify) return action.verify
     if (action.type === 'type' || action.type === 'setValue') {
       return { value: action.value ?? action.text ?? '' }
@@ -1198,7 +1198,7 @@ export class BrowserDomCdpProvider implements BrowserComputerUseProvider {
     return undefined
   }
 
-  private fallbackForFailure(failure: BrowserActionFailure | undefined, action: BrowserAction): BrowserFallbackSuggestion | undefined {
+  private fallbackForFailure(failure: BrowserActionFailure | undefined, action: ResolvedBrowserAction): BrowserFallbackSuggestion | undefined {
     if (!failure) return undefined
     // Page-level navigation never gets better through screenshots + HID.
     if (['navigate', 'reload', 'back', 'forward'].includes(action.type) && failure.code === 'verification_failed') return undefined
@@ -1305,13 +1305,17 @@ function pickUrl(...candidates: unknown[]): string | undefined {
   return undefined
 }
 
-function coerceBrowserAction(action: BrowserAction): BrowserAction {
+/** 入口归一化之后的动作：selector 一定是对象（字符串已转成 {css}/{xpath}） */
+type ResolvedBrowserAction = Omit<BrowserAction, 'selector'> & { selector?: BrowserSelector }
+
+function coerceBrowserAction(action: BrowserAction): ResolvedBrowserAction {
   const raw = action as BrowserAction & Record<string, unknown>
   const normalizedSelector =
     raw.selector !== undefined && raw.selector !== null
       ? normalizeBrowserSelector(raw.selector as BrowserSelector | string | Record<string, unknown>)
       : undefined
-  const base: BrowserAction = normalizedSelector !== undefined ? { ...action, selector: normalizedSelector } : action
+  const { selector: _rawSelector, ...rest } = action
+  const base: ResolvedBrowserAction = normalizedSelector !== undefined ? { ...rest, selector: normalizedSelector } : rest
   const url = pickUrl(raw.url, raw.value, raw.text, normalizedSelector?.url)
   const typeRaw = typeof raw.type === 'string' ? raw.type.trim() : ''
   const typeKey = typeRaw.toLowerCase()
@@ -1389,7 +1393,7 @@ function urlIncludesToken(url?: string): string | undefined {
   }
 }
 
-function isLinkLikeClick(action: BrowserAction): boolean {
+function isLinkLikeClick(action: ResolvedBrowserAction): boolean {
   if (action.type !== 'click') return false
   const element = action.element
   if (!element) {

@@ -368,9 +368,11 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       const normalized = normalizeInlineSelector(selector || {});
       const { elements, framePath } = candidateElements(normalized, suppressWarnings);
       const matchCount = elements.length;
-      const rawIndex = Number(normalized?.index ?? 0);
-      const requestedIndex = Number.isFinite(rawIndex) ? Math.max(0, Math.floor(rawIndex)) : 0;
-      const el = elements[requestedIndex] || null;
+      const rawIndex = normalized?.index == null ? 0 : Number(normalized.index);
+      // 小数 / 负数 index 不再向下取整去点别的元素，直接视为无效
+      const invalidIndex = !Number.isInteger(rawIndex) || rawIndex < 0;
+      const requestedIndex = invalidIndex ? 0 : rawIndex;
+      const el = invalidIndex ? null : elements[requestedIndex] || null;
       const matchedIndex = el ? requestedIndex : 0;
       return {
         normalized,
@@ -378,6 +380,8 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
         matchCount,
         matchedIndex,
         requestedIndex,
+        invalidIndex,
+        rawIndex,
         el,
         element: el ? serialize(el, framePath) : null,
       };
@@ -503,10 +507,20 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       if (style.visibility === 'hidden' || style.visibility === 'collapse') {
         return { clickable: false, reason: 'visibility:' + style.visibility };
       }
-      const opacity = style.opacity === '' ? 1 : Number(style.opacity);
-      if (Number.isFinite(opacity) && opacity <= 0) {
-        return { clickable: false, reason: 'opacity:0' };
+      // opacity 不继承也不影响命中测试：祖先 opacity:0 时目标自己仍是 1，要沿祖先链查
+      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+        const nodeStyle = node === el ? style : getComputedStyle(node);
+        const opacity = nodeStyle.opacity === '' ? 1 : Number(nodeStyle.opacity);
+        if (Number.isFinite(opacity) && opacity <= 0) {
+          return { clickable: false, reason: node === el ? 'opacity:0' : 'opacity:0 on ancestor ' + describeElement(node) };
+        }
       }
+      // 原生 disabled（含 fieldset[disabled] 连带禁用）的控件 click() 不会派发事件
+      try {
+        if (typeof el.matches === 'function' && el.matches(':disabled')) {
+          return { clickable: false, reason: 'disabled' };
+        }
+      } catch {}
       let rect = el.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) {
         return { clickable: false, reason: 'size ' + formatPx(rect.width) + 'x' + formatPx(rect.height) };
@@ -529,6 +543,28 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
         }
         if (hit !== el && !(typeof el.contains === 'function' && el.contains(hit))) {
           return { clickable: false, reason: 'covered by ' + describeElement(hit) };
+        }
+        // 目标在 iframe 里：再逐层到父文档命中测试 iframe 本身，防止父页面的遮罩盖住整个 iframe
+        let px = cx;
+        let py = cy;
+        let win = ownerDoc.defaultView;
+        for (let depth = 0; depth < 10; depth++) {
+          let frame = null;
+          try { frame = win && win.frameElement; } catch { frame = null; }
+          if (!frame) break;
+          const parentDoc = frame.ownerDocument;
+          if (!parentDoc || typeof parentDoc.elementFromPoint !== 'function') break;
+          const frameRect = frame.getBoundingClientRect();
+          px = frameRect.left + (frame.clientLeft || 0) + px;
+          py = frameRect.top + (frame.clientTop || 0) + py;
+          const parentHit = parentDoc.elementFromPoint(px, py);
+          if (!parentHit) {
+            return { clickable: false, reason: 'containing frame outside viewport' };
+          }
+          if (parentHit !== frame) {
+            return { clickable: false, reason: 'covered by ' + describeElement(parentHit) + ' (over containing frame)' };
+          }
+          win = parentDoc.defaultView;
         }
       }
       return { clickable: true };
@@ -553,7 +589,9 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
 
       if (!el && !['pressKey', 'hotkey', 'scroll'].includes(action.type)) {
         const selectorText = formatSelectorForMessage(selector);
-        const notFoundMessage = match.matchCount > 0
+        const notFoundMessage = match.invalidIndex
+          ? 'Browser selector index must be a non-negative integer, got ' + String(match.rawIndex) + ': ' + selectorText
+          : match.matchCount > 0
           ? 'Browser selector matched ' + match.matchCount + ' element(s), but index ' + match.requestedIndex + ' is out of range: ' + selectorText
           : 'Browser selector did not match an element: ' + selectorText;
         return {
@@ -671,7 +709,8 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       }
 
       const after = state(selector);
-      return { ok: true, before, after, element: selector ? findElement(selector) : element, method, matchCount: match.matchCount, matchedIndex: match.matchedIndex, warnings: warnings.slice() };
+      // 回执里的 element 是「实际点的那个」（派发前快照）；派发后的页面状态看 after，别重跑选择器指到别的元素
+      return { ok: true, before, after, element, method, matchCount: match.matchCount, matchedIndex: match.matchedIndex, warnings: warnings.slice() };
     }
 
     if (__spectraiTask === 'snapshot') return snapshot(__spectraiPayload.selector, __spectraiPayload.maxElements);
