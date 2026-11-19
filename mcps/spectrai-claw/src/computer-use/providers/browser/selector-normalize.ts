@@ -18,8 +18,16 @@ function nonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0
 }
 
-/** Agent 常传 {type,value}/{kind,value}；内部只认扁平 css|xpath|text|... */
-export function normalizeBrowserSelector(input?: BrowserSelector | Record<string, unknown> | null): BrowserSelector | undefined {
+/** Agent 常传字符串或 {type,value}/{kind,value}；内部只认扁平 css|xpath|text|... */
+export function normalizeBrowserSelector(input?: BrowserSelector | string | Record<string, unknown> | null): BrowserSelector | undefined {
+  if (typeof input === 'string') {
+    const trimmed = input.trim()
+    if (!trimmed) return {}
+    // CSS selectors never start with '/' or '('; treat those as XPath and everything else as CSS.
+    return trimmed.startsWith('/') || trimmed.startsWith('(')
+      ? { xpath: trimmed }
+      : { css: trimmed }
+  }
   if (input == null || typeof input !== 'object' || Array.isArray(input)) return undefined
 
   const raw = { ...(input as Record<string, unknown>) }
@@ -58,7 +66,8 @@ export function normalizeBrowserSelector(input?: BrowserSelector | Record<string
   return out
 }
 
-export function hasSpecificLocatorIntent(input?: BrowserSelector | Record<string, unknown> | null): boolean {
+export function hasSpecificLocatorIntent(input?: BrowserSelector | string | Record<string, unknown> | null): boolean {
+  if (typeof input === 'string') return input.trim().length > 0
   if (input == null || typeof input !== 'object' || Array.isArray(input)) return false
   const raw = input as Record<string, unknown>
   if (hasResolvedLocatorFields(raw)) return true
@@ -72,7 +81,8 @@ export function hasSpecificLocatorIntent(input?: BrowserSelector | Record<string
   return false
 }
 
-export function hasResolvedLocatorFields(selector?: BrowserSelector | Record<string, unknown> | null): boolean {
+export function hasResolvedLocatorFields(selector?: BrowserSelector | string | Record<string, unknown> | null): boolean {
+  if (typeof selector === 'string') return nonEmptyString(selector)
   if (!selector || typeof selector !== 'object') return false
   const s = selector as Record<string, unknown>
   return Boolean(

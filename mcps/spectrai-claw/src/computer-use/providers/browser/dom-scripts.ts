@@ -1,10 +1,10 @@
 import type { BrowserAction, BrowserActionVerification, BrowserSelector } from './types.js'
 
-export function buildDomSnapshotExpression(selector: BrowserSelector | undefined, maxElements: number): string {
+export function buildDomSnapshotExpression(selector: BrowserSelector | string | undefined, maxElements: number): string {
   return wrapBrowserExpression('snapshot', { selector, maxElements })
 }
 
-export function buildFindElementExpression(selector: BrowserSelector): string {
+export function buildFindElementExpression(selector: BrowserSelector | string): string {
   return wrapBrowserExpression('find', { selector, maxElements: 1 })
 }
 
@@ -12,7 +12,7 @@ export function buildActionExpression(action: BrowserAction): string {
   return wrapBrowserExpression('action', { action })
 }
 
-export function buildElementStateExpression(selector?: BrowserSelector, verification?: BrowserActionVerification): string {
+export function buildElementStateExpression(selector?: BrowserSelector | string, verification?: BrowserActionVerification): string {
   return wrapBrowserExpression('state', { selector, verification })
 }
 
@@ -198,8 +198,9 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       };
     }
 
-    function resolveDocument(selector) {
-      const framePath = Array.isArray(selector?.framePath) ? selector.framePath : [];
+    function resolveDocument(selector, suppressWarnings) {
+      const normalized = normalizeInlineSelector(selector || {});
+      const framePath = Array.isArray(normalized?.framePath) ? normalized.framePath : [];
       let doc = document;
       const resolvedPath = [];
       for (const entry of framePath) {
@@ -210,7 +211,7 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
           frame = doc.querySelector(String(entry));
         }
         if (!frame) {
-          warnings.push('frame_not_found:' + entry);
+          if (!suppressWarnings) warnings.push('frame_not_found:' + entry);
           return { doc, framePath: resolvedPath, complete: false };
         }
         resolvedPath.push(String(entry));
@@ -218,7 +219,7 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
           doc = frame.contentDocument;
           if (!doc) throw new Error('frame has no contentDocument');
         } catch (error) {
-          warnings.push('cross_origin_frame:' + entry);
+          if (!suppressWarnings) warnings.push('cross_origin_frame:' + entry);
           return { doc, framePath: resolvedPath, complete: false, crossOrigin: true };
         }
       }
@@ -280,9 +281,17 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       return false;
     }
 
-    // Defensive normalize: Agent may pass {type,value}/{kind,value} if tools missed it.
+    // Defensive normalize: Agent may pass a string selector or {type,value}/{kind,value} if tools missed it.
     function normalizeInlineSelector(input) {
-      if (!input || typeof input !== 'object') return input || {};
+      if (typeof input === 'string') {
+        const trimmed = input.trim();
+        if (!trimmed) return {};
+        // CSS selectors never start with '/' or '('; treat those as XPath and everything else as CSS.
+        return trimmed.startsWith('/') || trimmed.startsWith('(')
+          ? { xpath: trimmed }
+          : { css: trimmed };
+      }
+      if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
       const raw = Object.assign({}, input);
       if (raw['aria-label'] != null && raw.ariaLabel == null) raw.ariaLabel = raw['aria-label'];
       const kindRaw = raw.kind ?? raw.type;
@@ -302,9 +311,9 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       return raw;
     }
 
-    function candidateElements(selector) {
+    function candidateElements(selector, suppressWarnings) {
       selector = normalizeInlineSelector(selector || {});
-      const resolved = resolveDocument(selector);
+      const resolved = resolveDocument(selector, suppressWarnings);
       const doc = resolved.doc;
       let candidates = [];
       try {
@@ -318,11 +327,11 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
         } else if (hasSpecificLocatorIntent(selector) && !hasResolvedLocatorFields(selector)) {
           // Specific intent but no usable locator field → empty, never DEFAULT_SELECTOR fake hit.
           candidates = [];
-          warnings.push('unresolved_locator_intent');
+          if (!suppressWarnings) warnings.push('unresolved_locator_intent');
         } else if (__spectraiTask !== 'snapshot' && !hasResolvedLocatorFields(selector)) {
           // find/action/state: {} / blank locator must not DEFAULT to first link.
           candidates = [];
-          warnings.push('empty_selector');
+          if (!suppressWarnings) warnings.push('empty_selector');
         } else if (selector?.text || selector?.role || selector?.ariaLabel || selector?.testId || selector?.bounds) {
           candidates = Array.from(doc.querySelectorAll(DEFAULT_SELECTOR));
           candidates = candidates.concat(Array.from(doc.body?.querySelectorAll('*') || []));
@@ -331,7 +340,7 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
           candidates = Array.from(doc.querySelectorAll(DEFAULT_SELECTOR));
         }
       } catch (error) {
-        warnings.push('selector_error:' + error.message);
+        if (!suppressWarnings) warnings.push('selector_error:' + error.message);
         candidates = [];
       }
 
@@ -355,15 +364,48 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       return { elements: candidates, framePath: resolved.framePath, warnings };
     }
 
+    function findMatch(selector, suppressWarnings) {
+      const normalized = normalizeInlineSelector(selector || {});
+      const { elements, framePath } = candidateElements(normalized, suppressWarnings);
+      const matchCount = elements.length;
+      const rawIndex = normalized?.index == null ? 0 : Number(normalized.index);
+      // 小数 / 负数 index 不再向下取整去点别的元素，直接视为无效
+      const invalidIndex = !Number.isInteger(rawIndex) || rawIndex < 0;
+      const requestedIndex = invalidIndex ? 0 : rawIndex;
+      const el = invalidIndex ? null : elements[requestedIndex] || null;
+      const matchedIndex = el ? requestedIndex : 0;
+      return {
+        normalized,
+        elements,
+        matchCount,
+        matchedIndex,
+        requestedIndex,
+        invalidIndex,
+        rawIndex,
+        el,
+        element: el ? serialize(el, framePath) : null,
+      };
+    }
+
+    function multiMatchWarning(matchCount, matchedIndex, verb) {
+      return (
+        'Selector matched ' +
+        matchCount +
+        ' elements; ' +
+        verb +
+        ' index ' +
+        matchedIndex +
+        ' (0-based). The selector may be too broad — consider adding selector.index or a more specific selector.'
+      );
+    }
+
     function findElement(selector) {
-      const { elements, framePath } = candidateElements(selector || {});
-      const index = Math.max(0, Number(selector?.index || 0));
-      const el = elements[index] || null;
-      return el ? serialize(el, framePath) : null;
+      return findMatch(selector, true).element;
     }
 
     function snapshot(selector, maxElements) {
-      const baseSelector = selector && Object.keys(selector).length > 0 ? selector : { visible: true };
+      const normalized = selector != null ? normalizeInlineSelector(selector) : {};
+      const baseSelector = Object.keys(normalized).length > 0 ? normalized : { visible: true };
       const { elements, framePath } = candidateElements(baseSelector);
       return {
         url: location.href,
@@ -396,7 +438,8 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
     }
 
     function state(selector) {
-      const element = selector ? findElement(selector) : null;
+      const normalized = selector != null ? normalizeInlineSelector(selector) : undefined;
+      const element = normalized && Object.keys(normalized).length > 0 ? findElement(normalized) : null;
       return {
         url: location.href,
         title: document.title,
@@ -429,26 +472,164 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
       return aliases[key] || key;
     }
 
+    function describeElement(node) {
+      if (!node || !node.tagName) return String(node);
+      let desc = node.tagName.toLowerCase();
+      if (node.id) desc += '#' + node.id;
+      const rawClass = typeof node.className === 'string'
+        ? node.className
+        : typeof node.getAttribute === 'function'
+          ? String(node.getAttribute('class') || '')
+          : '';
+      const cls = rawClass.trim().split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
+      if (cls) desc += '.' + cls;
+      return '<' + desc + '>';
+    }
+
+    function formatPx(n) {
+      return Number(Number(n).toFixed(2));
+    }
+
+    function formatSelectorForMessage(selector) {
+      if (!selector || typeof selector !== 'object') return '{}';
+      try {
+        return JSON.stringify(selector);
+      } catch {
+        return String(selector);
+      }
+    }
+
+    function checkClickability(el) {
+      const style = getComputedStyle(el);
+      if (style.display === 'none') {
+        return { clickable: false, reason: 'display:none' };
+      }
+      if (style.visibility === 'hidden' || style.visibility === 'collapse') {
+        return { clickable: false, reason: 'visibility:' + style.visibility };
+      }
+      // opacity 不继承也不影响命中测试：祖先 opacity:0 时目标自己仍是 1，要沿祖先链查
+      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+        const nodeStyle = node === el ? style : getComputedStyle(node);
+        const opacity = nodeStyle.opacity === '' ? 1 : Number(nodeStyle.opacity);
+        if (Number.isFinite(opacity) && opacity <= 0) {
+          return { clickable: false, reason: node === el ? 'opacity:0' : 'opacity:0 on ancestor ' + describeElement(node) };
+        }
+      }
+      // 原生 disabled（含 fieldset[disabled] 连带禁用）的控件 click() 不会派发事件
+      try {
+        if (typeof el.matches === 'function' && el.matches(':disabled')) {
+          return { clickable: false, reason: 'disabled' };
+        }
+      } catch {}
+      let rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) {
+        return { clickable: false, reason: 'size ' + formatPx(rect.width) + 'x' + formatPx(rect.height) };
+      }
+      // Scroll into view before hit-testing so offscreen elements are not falsely marked covered/outside viewport.
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) {
+          return { clickable: false, reason: 'size ' + formatPx(rect.width) + 'x' + formatPx(rect.height) };
+        }
+      }
+      const ownerDoc = el.ownerDocument || document;
+      if (ownerDoc && typeof ownerDoc.elementFromPoint === 'function') {
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const hit = ownerDoc.elementFromPoint(cx, cy);
+        if (!hit) {
+          return { clickable: false, reason: 'outside viewport (elementFromPoint returned null at ' + Math.round(cx) + ',' + Math.round(cy) + ')' };
+        }
+        if (hit !== el && !(typeof el.contains === 'function' && el.contains(hit))) {
+          return { clickable: false, reason: 'covered by ' + describeElement(hit) };
+        }
+        // 目标在 iframe 里：再逐层到父文档命中测试 iframe 本身，防止父页面的遮罩盖住整个 iframe
+        let px = cx;
+        let py = cy;
+        let win = ownerDoc.defaultView;
+        for (let depth = 0; depth < 10; depth++) {
+          let frame = null;
+          try { frame = win && win.frameElement; } catch { frame = null; }
+          if (!frame) break;
+          const parentDoc = frame.ownerDocument;
+          if (!parentDoc || typeof parentDoc.elementFromPoint !== 'function') break;
+          const frameRect = frame.getBoundingClientRect();
+          px = frameRect.left + (frame.clientLeft || 0) + px;
+          py = frameRect.top + (frame.clientTop || 0) + py;
+          const parentHit = parentDoc.elementFromPoint(px, py);
+          if (!parentHit) {
+            return { clickable: false, reason: 'containing frame outside viewport' };
+          }
+          if (parentHit !== frame) {
+            return { clickable: false, reason: 'covered by ' + describeElement(parentHit) + ' (over containing frame)' };
+          }
+          win = parentDoc.defaultView;
+        }
+      }
+      return { clickable: true };
+    }
+
     function runAction(action) {
-      const selector = action.selector || action.element?.metadata?.selector || (action.element?.metadata?.spectraiId ? { elementId: action.element.metadata.spectraiId } : undefined);
+      const hasExplicitSelector = action.selector !== undefined && action.selector !== null;
+      const rawSelector = hasExplicitSelector
+        ? action.selector
+        : action.element?.metadata?.selector || (action.element?.metadata?.spectraiId ? { elementId: action.element.metadata.spectraiId } : undefined);
+      const selector = rawSelector !== undefined && rawSelector !== null ? normalizeInlineSelector(rawSelector) : undefined;
       const before = state(selector);
-      let element = selector ? findElement(selector) : null;
-      let el = null;
-      if (element) {
-        const candidates = candidateElements({ elementId: element.metadata.spectraiId }).elements;
-        el = candidates[0] || null;
+      const match = selector
+        ? findMatch(selector)
+        : { normalized: {}, elements: [], matchCount: 0, matchedIndex: 0, requestedIndex: 0, el: null, element: null };
+      const element = match.element;
+      const el = match.el;
+      if (selector && match.matchCount > 1 && el) {
+        warnings.push(multiMatchWarning(match.matchCount, match.matchedIndex, 'acting on'));
       }
       const warningsBefore = warnings.slice();
 
       if (!el && !['pressKey', 'hotkey', 'scroll'].includes(action.type)) {
-        return { ok: false, before, after: before, element, warnings: warningsBefore, failure: { code: 'element_not_found', message: 'Browser selector did not match an element' } };
+        const selectorText = formatSelectorForMessage(selector);
+        const notFoundMessage = match.invalidIndex
+          ? 'Browser selector index must be a non-negative integer, got ' + String(match.rawIndex) + ': ' + selectorText
+          : match.matchCount > 0
+          ? 'Browser selector matched ' + match.matchCount + ' element(s), but index ' + match.requestedIndex + ' is out of range: ' + selectorText
+          : 'Browser selector did not match an element: ' + selectorText;
+        return {
+          ok: false,
+          before,
+          after: before,
+          element,
+          matchCount: match.matchCount,
+          matchedIndex: match.matchedIndex,
+          warnings: warningsBefore,
+          failure: { code: 'element_not_found', message: notFoundMessage },
+        };
       }
 
       let method = 'dom';
       try {
         switch (action.type) {
           case 'click':
-            el.scrollIntoView({ block: 'center', inline: 'center' });
+            if (action.allowHidden !== true) {
+              const clickCheck = checkClickability(el);
+              if (!clickCheck.clickable) {
+                return {
+                  ok: false,
+                  before,
+                  after: before,
+                  element,
+                  matchCount: match.matchCount,
+                  matchedIndex: match.matchedIndex,
+                  warnings: warningsBefore,
+                  failure: {
+                    code: 'element_not_clickable',
+                    message: 'Element is not clickable: ' + clickCheck.reason,
+                  },
+                };
+              }
+            } else if (typeof el.scrollIntoView === 'function') {
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            }
             el.click();
             break;
           case 'type':
@@ -513,26 +694,33 @@ function wrapBrowserExpression(task: 'snapshot' | 'find' | 'action' | 'state', p
               input = scope.querySelector ? scope.querySelector('input[type=file]') : null;
             }
             if (!input) {
-              return { ok: false, before, after: before, element, method: 'not-supported', warnings: warningsBefore, failure: { code: 'element_not_found', message: 'No input[type=file] at or around the selected element.', details: { fileInputsOnPage: document.querySelectorAll('input[type=file]').length } } };
+              return { ok: false, before, after: before, element, matchCount: match.matchCount, matchedIndex: match.matchedIndex, method: 'not-supported', warnings: warningsBefore, failure: { code: 'element_not_found', message: 'No input[type=file] at or around the selected element.', details: { fileInputsOnPage: document.querySelectorAll('input[type=file]').length } } };
             }
             const token = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2);
             input.setAttribute('data-spectrai-upload', token);
-            return { ok: true, before, after: before, element, method: 'cdp-dom', uploadToken: token, warnings: warnings.slice() };
+            return { ok: true, before, after: before, element, matchCount: match.matchCount, matchedIndex: match.matchedIndex, method: 'cdp-dom', uploadToken: token, warnings: warnings.slice() };
           }
           default:
             method = 'not-supported';
-            return { ok: false, before, after: before, element, method, warnings: warningsBefore, failure: { code: 'unsupported_action', message: 'Unsupported browser action: ' + action.type } };
+            return { ok: false, before, after: before, element, matchCount: match.matchCount, matchedIndex: match.matchedIndex, method, warnings: warningsBefore, failure: { code: 'unsupported_action', message: 'Unsupported browser action: ' + action.type } };
         }
       } catch (error) {
-        return { ok: false, before, after: before, element, method, warnings: warningsBefore, failure: { code: 'internal_error', message: error.message || String(error) } };
+        return { ok: false, before, after: before, element, matchCount: match.matchCount, matchedIndex: match.matchedIndex, method, warnings: warningsBefore, failure: { code: 'internal_error', message: error.message || String(error) } };
       }
 
       const after = state(selector);
-      return { ok: true, before, after, element: selector ? findElement(selector) : element, method, warnings: warnings.slice() };
+      // 回执里的 element 是「实际点的那个」（派发前快照）；派发后的页面状态看 after，别重跑选择器指到别的元素
+      return { ok: true, before, after, element, method, matchCount: match.matchCount, matchedIndex: match.matchedIndex, warnings: warnings.slice() };
     }
 
     if (__spectraiTask === 'snapshot') return snapshot(__spectraiPayload.selector, __spectraiPayload.maxElements);
-    if (__spectraiTask === 'find') return { element: findElement(__spectraiPayload.selector), warnings };
+    if (__spectraiTask === 'find') {
+      const match = findMatch(__spectraiPayload.selector);
+      if (match.matchCount > 1 && match.el) {
+        warnings.push(multiMatchWarning(match.matchCount, match.matchedIndex, 'returning'));
+      }
+      return { element: match.element, matchCount: match.matchCount, matchedIndex: match.matchedIndex, warnings };
+    }
     if (__spectraiTask === 'state') return state(__spectraiPayload.selector);
     if (__spectraiTask === 'action') return runAction(__spectraiPayload.action);
     return { warnings, failure: { code: 'unsupported_task', message: __spectraiTask } };

@@ -410,7 +410,7 @@ test('BrowserDomCdpProvider capabilities: reload/back/forward/wait/newTab/closeT
 })
 
 interface FakeCdpServerOptions {
-  mode?: 'form' | 'link-navigation' | 'same-page-toggle' | 'noop-click'
+  mode?: 'form' | 'link-navigation' | 'same-page-toggle' | 'noop-click' | 'multi-match-and-blocked'
   emptyTargets?: boolean
   /** 模拟 Electron 把 SpectrAI 自身窗口也暴露成 target（列在最前，最容易被误选） */
   appTargetUrl?: string
@@ -625,6 +625,19 @@ function fakeRuntimeEvaluate(
   }
 
   if (expression.includes('const __spectraiTask = "find"')) {
+    if (mode === 'multi-match-and-blocked') {
+      return {
+        result: {
+          type: 'object',
+          value: {
+            element: fakeLinkElement(),
+            matchCount: 227,
+            matchedIndex: 0,
+            warnings: ['Selector matched 227 elements; returning index 0 (0-based). The selector may be too broad — consider adding selector.index or a more specific selector.'],
+          },
+        },
+      }
+    }
     return {
       result: {
         type: 'object',
@@ -637,6 +650,44 @@ function fakeRuntimeEvaluate(
   }
 
   if (expression.includes('const __spectraiTask = "action"')) {
+    if (mode === 'multi-match-and-blocked') {
+      if (expression.includes('"allowHidden":true') || expression.includes('"css":"a[href*=\'issues\']"')) {
+        const before = fakeState('off', { mutationHash: 'off' })
+        page.mutationHash = 'on'
+        return {
+          result: {
+            type: 'object',
+            value: {
+              ok: true,
+              method: 'dom',
+              matchCount: 3,
+              matchedIndex: 0,
+              before,
+              after: fakeState('on', { mutationHash: 'on' }),
+              element: fakeLinkElement(),
+              warnings: ['Selector matched 3 elements; acting on index 0 (0-based).'],
+            },
+          },
+        }
+      }
+      const state = fakeState('', { url: page.url, title: page.title, mutationHash: 'idle' })
+      return {
+        result: {
+          type: 'object',
+          value: {
+            ok: false,
+            method: 'dom',
+            matchCount: 227,
+            matchedIndex: 0,
+            before: state,
+            after: state,
+            element: fakeLinkElement(),
+            warnings: ['Selector matched 227 elements; acting on index 0 (0-based).'],
+            failure: { code: 'element_not_clickable', message: 'Element is not clickable: covered by <div.modal-overlay>' },
+          },
+        },
+      }
+    }
     if (mode === 'link-navigation') {
       // Simulate async navigation: action returns stale page / missing old node after click.
       const before = fakeState('link', {
@@ -888,6 +939,39 @@ test('listTargets hides SpectrAI own window even when it is listed first', async
     assert.equal(targets.length, 1)
     assert.equal(targets[0]?.title, 'Fixture Form')
     assert.equal(targets.some((t) => isAppOwnTargetUrl(t.url)), false)
+  } finally {
+    await fake.close()
+  }
+})
+
+test('BrowserDomCdpProvider forwards string selector, matchCount/matchedIndex, and element_not_clickable', async () => {
+  const fake = await startFakeCdpServer({ mode: 'multi-match-and-blocked' })
+  try {
+    const provider = new BrowserDomCdpProvider({ browserURL: fake.url, defaultTimeoutMs: 1_500 })
+
+    const found = await provider.findElement("a[href*='issues']" as never)
+    assert.ok(found)
+    assert.deepEqual(found.metadata.selector, { css: "a[href*='issues']" })
+    assert.equal(found.metadata.matchCount, 227)
+    assert.equal(found.metadata.matchedIndex, 0)
+    assert.equal(found.metadata.warnings?.length, 1)
+
+    const clicked = await provider.executeAction({ type: 'click', selector: "a[href*='issues']" as never, timeoutMs: 50 })
+    assert.equal(clicked.ok, true)
+    assert.equal(clicked.matchCount, 3)
+    assert.equal(clicked.matchedIndex, 0)
+    assert.equal(clicked.warnings.length, 1)
+
+    const blocked = await provider.executeAction({ type: 'click', selector: { css: 'a' }, timeoutMs: 50 })
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.matchCount, 227)
+    assert.equal(blocked.matchedIndex, 0)
+    assert.equal(blocked.failure?.code, 'element_not_clickable')
+    assert.match(blocked.failure?.message ?? '', /covered by <div\.modal-overlay>/)
+    assert.equal(blocked.fallback, undefined)
+
+    const forced = await provider.executeAction({ type: 'click', selector: { css: 'a' }, allowHidden: true, timeoutMs: 50 })
+    assert.equal(forced.ok, true)
   } finally {
     await fake.close()
   }

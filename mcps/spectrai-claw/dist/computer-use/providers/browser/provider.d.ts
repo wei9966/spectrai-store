@@ -6,8 +6,14 @@ export declare class BrowserDomCdpProvider implements BrowserComputerUseProvider
     constructor(options?: BrowserConnectionOptions);
     listTargets(): Promise<BrowserTarget[]>;
     listWindows(): Promise<BrowserWindow[]>;
-    readDomSnapshot(selector?: BrowserSelector, maxElements?: number, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot>;
-    findElement(selector: BrowserSelector, target?: BrowserTargetQuery): Promise<BrowserElement | null>;
+    readDomSnapshot(selector?: BrowserSelector | string, maxElements?: number, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot>;
+    findElementWithReceipt(selector: BrowserSelector | string, target?: BrowserTargetQuery): Promise<{
+        element: BrowserElement | null;
+        matchCount: number;
+        matchedIndex: number;
+        warnings: string[];
+    }>;
+    findElement(selector: BrowserSelector | string, target?: BrowserTargetQuery): Promise<BrowserElement | null>;
     executeAction(action: BrowserAction, target?: BrowserTargetQuery): Promise<BrowserActionResult>;
     captureScreenshot(options?: BrowserScreenshotOptions, target?: BrowserTargetQuery): Promise<BrowserScreenshotResult>;
     getCapabilityReport(): Promise<BrowserCapabilityReport>;

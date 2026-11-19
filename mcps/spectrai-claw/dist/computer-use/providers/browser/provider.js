@@ -3,6 +3,7 @@ import { resolve as resolvePath } from 'node:path';
 import { CdpError, CdpHttpClient, CdpSession } from './cdp-client.js';
 import { buildActionExpression, buildDomSnapshotExpression, buildElementStateExpression, buildFindElementExpression } from './dom-scripts.js';
 import { ensureDebugBrowser } from './ensure-debug-browser.js';
+import { normalizeBrowserSelector } from './selector-normalize.js';
 export class BrowserDomCdpProvider {
     http;
     defaultTimeoutMs;
@@ -29,9 +30,10 @@ export class BrowserDomCdpProvider {
         }));
     }
     async readDomSnapshot(selector, maxElements = 200, target) {
-        const resolvedTarget = await this.resolveTarget(target ?? selector);
-        const payload = await this.evaluate(resolvedTarget, buildDomSnapshotExpression(selector, maxElements));
-        const elements = (payload.elements ?? []).map((element) => this.withTargetMetadata(element, resolvedTarget, selector));
+        const normalizedSelector = selector !== undefined ? normalizeBrowserSelector(selector) : undefined;
+        const resolvedTarget = await this.resolveTarget(target ?? normalizedSelector);
+        const payload = await this.evaluate(resolvedTarget, buildDomSnapshotExpression(normalizedSelector, maxElements));
+        const elements = (payload.elements ?? []).map((element) => this.withTargetMetadata(element, resolvedTarget, normalizedSelector));
         return {
             provider: 'browser',
             target: resolvedTarget,
@@ -50,10 +52,25 @@ export class BrowserDomCdpProvider {
             },
         };
     }
+    async findElementWithReceipt(selector, target) {
+        const normalizedSelector = normalizeBrowserSelector(selector) ?? {};
+        const resolvedTarget = await this.resolveTarget(target ?? normalizedSelector);
+        const payload = await this.evaluate(resolvedTarget, buildFindElementExpression(normalizedSelector));
+        const matchCount = typeof payload.matchCount === 'number' ? payload.matchCount : payload.element ? 1 : 0;
+        const matchedIndex = typeof payload.matchedIndex === 'number' ? payload.matchedIndex : 0;
+        const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+        const element = payload.element
+            ? this.withTargetMetadata(payload.element, resolvedTarget, normalizedSelector, {
+                ...(typeof payload.matchCount === 'number' ? { matchCount: payload.matchCount } : {}),
+                ...(typeof payload.matchedIndex === 'number' ? { matchedIndex: payload.matchedIndex } : {}),
+                ...(warnings.length > 0 ? { warnings } : {}),
+            })
+            : null;
+        return { element, matchCount, matchedIndex, warnings };
+    }
     async findElement(selector, target) {
-        const resolvedTarget = await this.resolveTarget(target ?? selector);
-        const payload = await this.evaluate(resolvedTarget, buildFindElementExpression(selector));
-        return payload.element ? this.withTargetMetadata(payload.element, resolvedTarget, selector) : null;
+        const result = await this.findElementWithReceipt(selector, target);
+        return result.element;
     }
     async executeAction(action, target) {
         const normalizedInput = coerceBrowserAction(action);
@@ -87,7 +104,9 @@ export class BrowserDomCdpProvider {
         }
         const targetElement = raw.element ? this.withTargetMetadata(raw.element, resolvedTarget, actionWithSelector.selector) : actionWithSelector.element;
         const beforeState = raw.before ?? before;
-        const verified = await this.verifyAction(resolvedTarget, actionWithSelector, beforeState, raw.after);
+        const verified = raw.ok === true
+            ? await this.verifyAction(resolvedTarget, actionWithSelector, beforeState, raw.after)
+            : { ok: false, status: 'not_requested', checks: [], after: raw.after };
         const { after: verifiedAfter, ...verification } = verified;
         const afterState = verifiedAfter ?? raw.after;
         const warnings = raw.warnings ?? [];
@@ -111,6 +130,8 @@ export class BrowserDomCdpProvider {
             action: actionWithSelector.type,
             method: raw.method ?? 'dom',
             target: targetElement ?? undefined,
+            ...(typeof raw.matchCount === 'number' ? { matchCount: raw.matchCount } : {}),
+            ...(typeof raw.matchedIndex === 'number' ? { matchedIndex: raw.matchedIndex } : {}),
             before: beforeState,
             after: afterState,
             verification,
@@ -820,10 +841,11 @@ export class BrowserDomCdpProvider {
         if (targets.length === 0) {
             throw new CdpError('no_page_targets', 'No CDP page targets were found. Start Chrome/Edge with --remote-debugging-port=9222.');
         }
-        const queryTargetId = query && 'targetId' in query ? query.targetId : undefined;
-        const queryWebSocketDebuggerUrl = query && 'webSocketDebuggerUrl' in query ? query.webSocketDebuggerUrl : undefined;
-        const queryUrlIncludes = query?.urlIncludes;
-        const queryTitleIncludes = query?.titleIncludes;
+        const queryObj = query && typeof query === 'object' ? query : undefined;
+        const queryTargetId = queryObj && 'targetId' in queryObj ? queryObj.targetId : undefined;
+        const queryWebSocketDebuggerUrl = queryObj && 'webSocketDebuggerUrl' in queryObj ? queryObj.webSocketDebuggerUrl : undefined;
+        const queryUrlIncludes = queryObj?.urlIncludes;
+        const queryTitleIncludes = queryObj?.titleIncludes;
         const matches = (target) => {
             if (!target.webSocketDebuggerUrl)
                 return false;
@@ -880,13 +902,14 @@ export class BrowserDomCdpProvider {
             session.close();
         }
     }
-    withTargetMetadata(element, target, selector) {
+    withTargetMetadata(element, target, selector, extraMeta) {
         return {
             ...element,
             metadata: {
                 ...element.metadata,
                 targetId: target.targetId,
                 selector: selector ?? element.metadata.selector,
+                ...(extraMeta ?? {}),
             },
         };
     }
@@ -1047,6 +1070,8 @@ export class BrowserDomCdpProvider {
         // Page-level navigation never gets better through screenshots + HID.
         if (['navigate', 'reload', 'back', 'forward'].includes(action.type) && failure.code === 'verification_failed')
             return undefined;
+        if (failure.code === 'element_not_clickable')
+            return undefined;
         if (failure.code === 'cdp_unavailable' || failure.code === 'target_not_found') {
             return { provider: 'playwright', action: action.type, reason: 'Attach Playwright to the same CDP endpoint or start the browser with --remote-debugging-port.' };
         }
@@ -1150,25 +1175,30 @@ function pickUrl(...candidates) {
 }
 function coerceBrowserAction(action) {
     const raw = action;
-    const url = pickUrl(raw.url, raw.value, raw.text, raw.selector?.url);
+    const normalizedSelector = raw.selector !== undefined && raw.selector !== null
+        ? normalizeBrowserSelector(raw.selector)
+        : undefined;
+    const { selector: _rawSelector, ...rest } = action;
+    const base = normalizedSelector !== undefined ? { ...rest, selector: normalizedSelector } : rest;
+    const url = pickUrl(raw.url, raw.value, raw.text, normalizedSelector?.url);
     const typeRaw = typeof raw.type === 'string' ? raw.type.trim() : '';
     const typeKey = typeRaw.toLowerCase();
     if (typeRaw && RELOAD_ALIASES.has(typeKey)) {
-        return { ...action, type: 'reload' };
+        return { ...base, type: 'reload' };
     }
     if (typeRaw && BACK_ALIASES.has(typeKey)) {
-        return { ...action, type: 'back' };
+        return { ...base, type: 'back' };
     }
     if (typeRaw && FORWARD_ALIASES.has(typeKey)) {
-        return { ...action, type: 'forward' };
+        return { ...base, type: 'forward' };
     }
     if (typeRaw && NAVIGATE_ALIASES.has(typeKey)) {
-        return { ...action, type: 'navigate', ...(url ? { url } : {}) };
+        return { ...base, type: 'navigate', ...(url ? { url } : {}) };
     }
     if (!typeRaw && url) {
-        return { ...action, type: 'navigate', url };
+        return { ...base, type: 'navigate', url };
     }
-    return url ? { ...action, url } : action;
+    return url ? { ...base, url } : base;
 }
 function normalizeNavigateUrl(raw) {
     const trimmed = (raw ?? '').trim();

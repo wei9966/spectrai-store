@@ -64,6 +64,13 @@ const selectorSchema = {
     },
     additionalProperties: false,
 };
+/** 工具入参允许直接传字符串：CSS（以 / 或 ( 开头按 XPath），或上面的结构化选择器 */
+const selectorInputSchema = {
+    anyOf: [
+        { type: 'string', description: 'CSS selector string, e.g. "a[href*=issues]" or "#save"; strings starting with / or ( are treated as XPath.' },
+        selectorSchema,
+    ],
+};
 const verificationSchema = {
     type: 'object',
     properties: {
@@ -114,7 +121,7 @@ const actionSchema = {
             ],
             description: 'Use navigate (aliases: goto/open/load) with action.url to open a page. reload/back/forward are page-level CDP actions (not DOM click). Do not click the address bar.',
         },
-        selector: selectorSchema,
+        selector: selectorInputSchema,
         url: { type: 'string', description: 'Absolute or host/path URL for navigate; file:// URLs and local absolute paths are supported. example.com is normalized to https://example.com.' },
         text: { type: 'string' },
         value: { type: 'string' },
@@ -171,13 +178,13 @@ export function registerBrowserComputerUseTools() {
         properties: {
             connection: connectionSchema,
             target: targetSchema,
-            selector: selectorSchema,
+            selector: selectorInputSchema,
             maxElements: { type: 'number', description: 'Maximum DOM elements to return; defaults to 200.' },
         },
         additionalProperties: false,
     }, async (args) => {
         const provider = await createProvider(args);
-        const snapshot = await provider.readDomSnapshot(normalizeBrowserSelector(readObject(args.selector)), Number(args.maxElements ?? 200), readObject(args.target));
+        const snapshot = await provider.readDomSnapshot(normalizeBrowserSelector(readSelectorArg(args.selector)), Number(args.maxElements ?? 200), readObject(args.target));
         return json(snapshot);
     }, { title: 'Browser DOM state', readOnlyHint: true, destructiveHint: false, idempotentHint: false });
     registerTool('browser_find_element', 'Browser Computer Use (SpectrAI built-in browser by default — use browser_* for all web tasks): find one DOM element by css/xpath/text/role/aria-label/testId/framePath/url/title/bounds selector and return a canonical element with DOM metadata.', {
@@ -185,14 +192,14 @@ export function registerBrowserComputerUseTools() {
         properties: {
             connection: connectionSchema,
             target: targetSchema,
-            selector: selectorSchema,
+            selector: selectorInputSchema,
         },
         required: ['selector'],
         additionalProperties: false,
     }, async (args) => {
         const provider = await createProvider(args);
-        const element = await provider.findElement(normalizeBrowserSelector(readObject(args.selector)) ?? {}, readObject(args.target));
-        return json({ element });
+        const receipt = await provider.findElementWithReceipt(normalizeBrowserSelector(readSelectorArg(args.selector)) ?? {}, readObject(args.target));
+        return json(receipt);
     }, { title: 'Browser find element', readOnlyHint: true, destructiveHint: false, idempotentHint: false });
     registerTool('browser_execute_action', 'Browser Computer Use (SpectrAI built-in browser by default — use browser_* for all web tasks): execute DOM/CDP semantic browser actions such as click, setValue/type, select, scroll, hover, contextMenu, upload, navigate, reload, back and forward. upload: action.files = absolute local paths, selector = the file input or the visible upload button around it (no OS file dialog; never use python/pyautogui for uploads). Page-level reload/back/forward use background CDP (Page.reload / Page.getNavigationHistory), not DOM click or HID. To open a page, use action.type=navigate (aliases: goto/open/load) with action.url — do not click the address bar or type into omnibox. Do not use desktop screenshot, followForeground or HID.', {
         type: 'object',
@@ -423,6 +430,12 @@ async function createProvider(args) {
     const options = readObject(args.connection) ?? {};
     await ensureDebugBrowser(options);
     return new BrowserDomCdpProvider(options);
+}
+/** 选择器入参：字符串原样交给 normalizeBrowserSelector（按 CSS / XPath 归一），对象照旧。 */
+function readSelectorArg(value) {
+    if (typeof value === 'string')
+        return value;
+    return readObject(value);
 }
 function readObject(value) {
     if (value && typeof value === 'object' && !Array.isArray(value)) {

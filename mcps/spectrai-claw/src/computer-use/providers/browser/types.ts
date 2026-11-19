@@ -78,6 +78,9 @@ export interface BrowserDomMetadata {
   clickable: boolean
   source: 'dom' | 'cdp'
   score?: number
+  matchCount?: number
+  matchedIndex?: number
+  warnings?: string[]
 }
 
 export interface BrowserElement {
@@ -224,7 +227,8 @@ export interface BrowserActionVerification {
 
 export interface BrowserAction {
   type: BrowserActionType
-  selector?: BrowserSelector
+  /** 字符串按 CSS（/ 或 ( 开头按 XPath）归一 */
+  selector?: BrowserSelector | string
   element?: BrowserElement
   /** 打开网页用：navigate + url。不要去点地址栏。 */
   url?: string
@@ -245,6 +249,7 @@ export interface BrowserAction {
   }
   verify?: BrowserActionVerification
   timeoutMs?: number
+  allowHidden?: boolean
 }
 
 export interface BrowserElementState {
@@ -274,7 +279,7 @@ export interface BrowserFallbackSuggestion {
 }
 
 export interface BrowserActionFailure {
-  code: 'target_not_found' | 'element_not_found' | 'cdp_unavailable' | 'unsupported_action' | 'verification_failed' | 'permission_required' | 'cross_origin_frame' | 'invalid_arguments' | 'internal_error'
+  code: 'target_not_found' | 'element_not_found' | 'element_not_clickable' | 'cdp_unavailable' | 'unsupported_action' | 'verification_failed' | 'permission_required' | 'cross_origin_frame' | 'invalid_arguments' | 'internal_error'
   message: string
   details?: Record<string, unknown>
 }
@@ -297,6 +302,8 @@ export interface BrowserActionResult {
   action: BrowserActionType
   method: 'dom' | 'cdp-input' | 'cdp-dom' | 'not-supported'
   target?: BrowserElement
+  matchCount?: number
+  matchedIndex?: number
   before?: BrowserElementState
   after?: BrowserElementState
   verification?: BrowserActionVerificationResult
@@ -335,8 +342,8 @@ export interface BrowserCapabilityReport {
 export interface BrowserComputerUseProvider {
   listTargets(): Promise<BrowserTarget[]>
   listWindows(): Promise<BrowserWindow[]>
-  readDomSnapshot(selector?: BrowserSelector, maxElements?: number, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot>
-  findElement(selector: BrowserSelector, target?: BrowserTargetQuery): Promise<BrowserElement | null>
+  readDomSnapshot(selector?: BrowserSelector | string, maxElements?: number, target?: BrowserTargetQuery): Promise<BrowserDomSnapshot>
+  findElement(selector: BrowserSelector | string, target?: BrowserTargetQuery): Promise<BrowserElement | null>
   executeAction(action: BrowserAction, target?: BrowserTargetQuery): Promise<BrowserActionResult>
   captureScreenshot(options?: BrowserScreenshotOptions, target?: BrowserTargetQuery): Promise<BrowserScreenshotResult>
   waitForPage(options?: BrowserWaitForPageOptions, target?: BrowserTargetQuery): Promise<BrowserWaitForPageResult>
