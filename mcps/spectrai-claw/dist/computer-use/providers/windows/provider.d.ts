@@ -2,6 +2,9 @@ import { type ActionResult, type AppRef, type AppState, type AppStateOptions, ty
 export declare class WindowsComputerUseProvider {
     readonly id: "windows-uia-win32";
     readonly platform: "windows";
+    private warmupPromise;
+    /** Precompile the action helper so the first desktop_act does not pay the Add-Type cost. */
+    warmUp(): Promise<void>;
     listApps(): Promise<AppRef[]>;
     listWindows(): Promise<WindowRef[]>;
     getAppState(options?: AppStateOptions): Promise<AppState>;

@@ -29,6 +29,42 @@ const WARN_MARKER = '__SPECTRAI_WINDOWS_PROVIDER_WARN__'
 const sn = PolicyEngine.sanitizeNumber.bind(PolicyEngine)
 const sp = PolicyEngine.sanitizeForPowerShell.bind(PolicyEngine)
 
+// Shared by the action script and startup warmup: compiling this C# type on
+// the first action costs ~2s, so prewarm it while the MCP server is idle.
+const WIN32_SEMANTIC2_CS = `using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class Win32Semantic2 {
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 Msg, IntPtr wParam, string lParam, UInt32 fuFlags, UInt32 uTimeout, out UIntPtr lpdwResult);
+  [DllImport("user32.dll", SetLastError=true)]
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 Msg, IntPtr wParam, IntPtr lParam, UInt32 fuFlags, UInt32 uTimeout, out UIntPtr lpdwResult);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int n);
+  public static string CheckWindow(long hwndVal, uint expectedPid) {
+    if (hwndVal <= 0) return "window_gone";
+    IntPtr h = new IntPtr(hwndVal);
+    if (!IsWindow(h)) return "window_gone";
+    uint pid = 0;
+    GetWindowThreadProcessId(h, out pid);
+    if (expectedPid > 0 && pid != expectedPid) return "pid_mismatch";
+    if (IsIconic(h)) return "window_minimized";
+    return "ok";
+  }
+  public static bool OwnsHwnd(long hwndVal, uint expectedPid) {
+    if (hwndVal <= 0 || expectedPid == 0) return false;
+    IntPtr h = new IntPtr(hwndVal);
+    if (!IsWindow(h)) return false;
+    uint pid = 0;
+    GetWindowThreadProcessId(h, out pid);
+    return pid == expectedPid;
+  }
+}`
+
 interface RawActionResult {
   ok?: boolean
   method?: string
@@ -40,9 +76,11 @@ interface RawActionResult {
   unsupportedReason?: string
   localObserved?: boolean
   afterValue?: string
-  afterSelected?: string
+  beforeToggle?: string
   afterToggle?: string
+  beforeExpand?: string
   afterExpand?: string
+  afterSelected?: string
   afterFocus?: string
   fgBeforeHwnd?: number
   fgBeforePid?: number
@@ -318,6 +356,27 @@ function actionMatrix(): CapabilityActionEntry[] {
 export class WindowsComputerUseProvider {
   readonly id = WINDOWS_PROVIDER_ID
   readonly platform = 'windows' as const
+  private warmupPromise: Promise<void> | null = null
+
+  /** Precompile the action helper so the first desktop_act does not pay the Add-Type cost. */
+  async warmUp(): Promise<void> {
+    if (process.platform !== 'win32') return
+    if (!this.warmupPromise) {
+      const script = `if (-not ('Win32Semantic2' -as [type])) {
+Add-Type @"
+${WIN32_SEMANTIC2_CS}
+"@
+}
+Write-Output 'WARMED'`
+      this.warmupPromise = shell.exec(script, 15000).then((r) => {
+        if (r.exitCode !== 0) throw new Error(r.stderr || 'Win32Semantic2 warmup failed')
+      }).catch((err) => {
+        this.warmupPromise = null
+        throw err
+      })
+    }
+    return this.warmupPromise
+  }
 
   async listApps(): Promise<AppRef[]> {
     if (process.platform !== 'win32') return []
@@ -671,7 +730,10 @@ Write-Output ('${JSON_MARKER}' + $json)
         }
       }
       if (options.action === 'toggle') {
-        const beforeState = before?.toggleState ?? ''
+        // Compare against the state immediately before THIS dispatch. The
+        // snapshot's before.toggleState is stale after the first toggle, which
+        // made every second toggle on the same ref report verification failed.
+        const beforeState = raw.beforeToggle || before?.toggleState || ''
         const afterState = raw.afterToggle ?? ''
         const passed = Boolean(afterState) && (!beforeState || beforeState !== afterState)
         return {
@@ -683,7 +745,7 @@ Write-Output ('${JSON_MARKER}' + $json)
         }
       }
       if (options.action === 'expandCollapse') {
-        const beforeState = before?.expandCollapseState ?? ''
+        const beforeState = raw.beforeExpand || before?.expandCollapseState || ''
         const afterState = raw.afterExpand ?? ''
         const passed = Boolean(afterState) && (!beforeState || beforeState !== afterState)
         return {
@@ -723,10 +785,14 @@ Write-Output ('${JSON_MARKER}' + $json)
         return { attempted: true, passed: after.hasKeyboardFocus === true, method: 'uia_focus_reread', reason: after.hasKeyboardFocus ? undefined : 'focus_state_not_confirmed', before, after }
       }
       if (options.action === 'toggle') {
-        return { attempted: true, passed: before?.toggleState == null || after.toggleState == null || before.toggleState !== after.toggleState, method: 'uia_toggle_reread', reason: 'toggle_state_unchanged_or_unobservable', before, after }
+        const beforeState = before?.toggleState ?? ''
+        const afterState = after.toggleState ?? ''
+        return { attempted: true, passed: Boolean(afterState) && (!beforeState || beforeState !== afterState), method: 'uia_toggle_reread', reason: Boolean(afterState) && (!beforeState || beforeState !== afterState) ? undefined : 'toggle_state_unchanged_or_unobservable', before, after }
       }
       if (options.action === 'expandCollapse') {
-        return { attempted: true, passed: before?.expandCollapseState == null || after.expandCollapseState == null || before.expandCollapseState !== after.expandCollapseState, method: 'uia_expandcollapse_reread', reason: 'expand_collapse_state_unchanged_or_unobservable', before, after }
+        const beforeState = before?.expandCollapseState ?? ''
+        const afterState = after.expandCollapseState ?? ''
+        return { attempted: true, passed: Boolean(afterState) && (!beforeState || beforeState !== afterState), method: 'uia_expandcollapse_reread', reason: Boolean(afterState) && (!beforeState || beforeState !== afterState) ? undefined : 'expand_collapse_state_unchanged_or_unobservable', before, after }
       }
       return { attempted: true, passed: true, method: 'uia_tree_reread', before, after }
     } catch (err) {
@@ -804,39 +870,7 @@ Write-Output ('${JSON_MARKER}' + (@{ ok = $true; method = 'sendKeysForeground'; 
     const script = `
 if (-not ('Win32Semantic2' -as [type])) {
 Add-Type @"
-using System;
-using System.Text;
-using System.Runtime.InteropServices;
-public class Win32Semantic2 {
-  [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 Msg, IntPtr wParam, string lParam, UInt32 fuFlags, UInt32 uTimeout, out UIntPtr lpdwResult);
-  [DllImport("user32.dll", SetLastError=true)]
-  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 Msg, IntPtr wParam, IntPtr lParam, UInt32 fuFlags, UInt32 uTimeout, out UIntPtr lpdwResult);
-  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int n);
-  public static string CheckWindow(long hwndVal, uint expectedPid) {
-    if (hwndVal <= 0) return "window_gone";
-    IntPtr h = new IntPtr(hwndVal);
-    if (!IsWindow(h)) return "window_gone";
-    uint pid = 0;
-    GetWindowThreadProcessId(h, out pid);
-    if (expectedPid > 0 && pid != expectedPid) return "pid_mismatch";
-    if (IsIconic(h)) return "window_minimized";
-    return "ok";
-  }
-  public static bool OwnsHwnd(long hwndVal, uint expectedPid) {
-    if (hwndVal <= 0 || expectedPid == 0) return false;
-    IntPtr h = new IntPtr(hwndVal);
-    if (!IsWindow(h)) return false;
-    uint pid = 0;
-    GetWindowThreadProcessId(h, out pid);
-    return pid == expectedPid;
-  }
-}
+${WIN32_SEMANTIC2_CS}
 "@
 }
 $meta = @{
@@ -866,7 +900,7 @@ $allowForegroundFocus = ${psBool(allowForegroundFocus)}
 $result = @{
   ok = $false; method = ''; reason = ''; failureCode = ''; action = $actionKind
   requiresForeground = $false; visionFallbackNeeded = $false; unsupportedReason = ''
-  localObserved = $false; afterValue = ''; afterSelected = ''; afterToggle = ''; afterExpand = ''; afterFocus = ''
+  localObserved = $false; afterValue = ''; afterSelected = ''; beforeToggle = ''; afterToggle = ''; beforeExpand = ''; afterExpand = ''; afterFocus = ''
   fgBeforeHwnd = 0; fgBeforePid = 0; fgBeforeTitle = ''
   fgAfterHwnd = 0; fgAfterPid = 0; fgAfterTitle = ''
 }
@@ -1078,6 +1112,19 @@ function Resolve-Target {
   return $best
 }
 
+function Read-PreActionState {
+  param([Windows.Automation.AutomationElement]$el)
+  try {
+    if ($actionKind -eq 'toggle') {
+      $tpObj = Try-Pattern $el ([Windows.Automation.TogglePattern]::Pattern)
+      if ($tpObj) { $result.beforeToggle = [string]([Windows.Automation.TogglePattern]$tpObj).Current.ToggleState }
+    } elseif ($actionKind -eq 'expandCollapse') {
+      $epObj = Try-Pattern $el ([Windows.Automation.ExpandCollapsePattern]::Pattern)
+      if ($epObj) { $result.beforeExpand = [string]([Windows.Automation.ExpandCollapsePattern]$epObj).Current.ExpandCollapseState }
+    }
+  } catch {}
+}
+
 function Read-LocalPostState {
   param([Windows.Automation.AutomationElement]$el)
   try {
@@ -1098,6 +1145,36 @@ function Read-LocalPostState {
   }
 }
 
+# Poll until the action's local effect is observable (max 180ms). Succeeds on
+# the first read for synchronous controls instead of paying a fixed 30ms sleep;
+# slow controls get more than the old single 30ms read.
+function Wait-LocalPostState {
+  param([Windows.Automation.AutomationElement]$el)
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(180)
+  while ($true) {
+    Read-LocalPostState $el
+    if (-not $result.localObserved) { return }
+    $ready = $true
+    if ($meta.IsPassword -and ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type')) {
+      return
+    } elseif ($actionKind -eq 'type') {
+      return
+    } elseif ($actionKind -eq 'setValue' -or $actionKind -eq 'clear') {
+      $ready = ($result.afterValue -ceq $targetText)
+    } elseif ($actionKind -eq 'toggle') {
+      $ready = [string]::IsNullOrEmpty($result.beforeToggle) -or ($result.afterToggle -cne $result.beforeToggle)
+    } elseif ($actionKind -eq 'expandCollapse') {
+      $ready = [string]::IsNullOrEmpty($result.beforeExpand) -or ($result.afterExpand -cne $result.beforeExpand)
+    } elseif ($actionKind -eq 'select') {
+      $ready = ($result.afterSelected -eq 'True') -or ($result.afterFocus -eq 'True')
+    } elseif ($actionKind -eq 'focus') {
+      $ready = ($result.afterFocus -eq 'True')
+    }
+    if ($ready -or [DateTime]::UtcNow -ge $deadline) { return }
+    Start-Sleep -Milliseconds 5
+  }
+}
+
 try {
   $fgBefore = Read-ForegroundInfo
   $result.fgBeforeHwnd = $fgBefore.hwnd
@@ -1107,6 +1184,7 @@ try {
   $script:candidates = @()
   $script:seen = @{}
   $best = Resolve-Target
+  if ($null -ne $best -and ($actionKind -eq 'toggle' -or $actionKind -eq 'expandCollapse')) { Read-PreActionState $best }
   if ($null -eq $best) {
     if (-not $result.reason) { $result.reason = 'uia_element_not_found' }
   } elseif ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type') {
@@ -1214,9 +1292,8 @@ try {
   }
 
   if ($result.ok -and $null -ne $best) {
-    Start-Sleep -Milliseconds 30
     if ($actionKind -ne 'invoke' -and $actionKind -ne 'click' -and $actionKind -ne 'clickFallback') {
-      Read-LocalPostState $best
+      Wait-LocalPostState $best
     }
   }
   $fgAfter = Read-ForegroundInfo

@@ -145,6 +145,14 @@ test('occluded target window: screenshot-free snapshot + batch setValue/toggle/s
   assert.equal(cleared.data.verification.status, 'verified')
   assert.equal(cleared.data.verification.actualValue, '')
 
+  // Regression: repeated toggles on the same snapshot ref must all verify.
+  // Comparing against stale snapshot.beforeToggle failed every second toggle.
+  for (let i = 0; i < 3; i++) {
+    const toggled = await callSemantic('sess-A', 'desktop_act', { ref: chkEl.ref, action: 'toggle' })
+    assert.equal(toggled.isError, false, `toggle #${i + 1}: ${toggled.rawText}`)
+    assert.equal(toggled.data.verification.status, 'verified', `toggle #${i + 1}`)
+  }
+
   // Physical mouse cursor must never be moved into the target window by semantic actions
   const cursorAfter = getCursorPos()
   const cursorMoved = cursorAfter.x !== cursorBefore.x || cursorAfter.y !== cursorBefore.y

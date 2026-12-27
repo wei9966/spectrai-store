@@ -8,6 +8,7 @@ import { registerSemanticDesktopTools } from './tools/semantic-desktop-tools.js'
 import { registerShellTools } from './tools/shell-tools.js'
 import { registerFileTools } from './tools/file-tools.js'
 import { registerBrowserComputerUseTools } from './computer-use/providers/browser/index.js'
+import { windowsComputerUseProvider } from './computer-use/providers/windows/index.js'
 import { shell } from './helpers/PersistentShell.js'
 import { contextFromMeta, runWithToolCallContext } from './tools/call-context.js'
 
@@ -50,9 +51,10 @@ async function main() {
   registerFileTools()
   registerBrowserComputerUseTools()
 
-  // Only bootstrap PersistentShell on Windows — macOS uses DarwinHelper instead
+  // Only bootstrap PersistentShell on Windows — macOS uses DarwinHelper instead.
+  // Warm the action C# helper in the background so the first desktop_act is not cold.
   if (process.platform === 'win32') {
-    shell.start().catch(() => {})
+    shell.start().then(() => windowsComputerUseProvider.warmUp()).catch(() => {})
   }
   const transport = new StdioServerTransport()
   await server.connect(transport)
