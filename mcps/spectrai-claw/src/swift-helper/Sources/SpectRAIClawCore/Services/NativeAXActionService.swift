@@ -123,10 +123,11 @@ public enum NativeAXActionService {
 
         let actualLabel = elementLabel(element)
         let labelOK = expected.label.isEmpty ? true : labelsMatch(expected.label, actualLabel)
+        let exactLabelOK = expected.label.isEmpty ? true : labelsMatchExactly(expected.label, actualLabel)
         let boundsOK = boundsMatch(copyBounds(element), expected.bounds)
 
         if strictBackground {
-            if !textInputRoles.contains(actualRole) && !labelOK {
+            if !textInputRoles.contains(actualRole) && !exactLabelOK {
                 throw NativeAXActionError.stale("Resolved AX element label changed from '\(expected.label)' to '\(actualLabel)'")
             }
             if !boundsOK {
@@ -195,6 +196,15 @@ public enum NativeAXActionService {
         let a = normalize(actual)
         guard !e.isEmpty, !a.isEmpty else { return false }
         return e == a || e.contains(a) || a.contains(e)
+    }
+
+    // strictBackground must not accept "Continue" -> "Continue and Pay": any
+    // label mutation could silently change what a button does.
+    private static func labelsMatchExactly(_ expected: String, _ actual: String) -> Bool {
+        let e = normalize(expected)
+        let a = normalize(actual)
+        guard !e.isEmpty, !a.isEmpty else { return false }
+        return e == a
     }
 
     private static func boundsMatch(_ actual: Bounds?, _ expected: Bounds) -> Bool {

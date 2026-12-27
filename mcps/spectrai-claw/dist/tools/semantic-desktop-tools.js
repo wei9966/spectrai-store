@@ -13,6 +13,7 @@ import { SessionStateStore } from './call-context.js';
 import { windowsComputerUseProvider } from '../computer-use/providers/windows/index.js';
 import { getDaemonClient } from '../helpers/DarwinHelper.js';
 import { DaemonError } from '../helpers/ipc/protocol.js';
+import { collectUnapprovedBatchRisks, reviewSemanticActionRisk, windowsRiskLabels } from './action-risk-review.js';
 let darwinClientProvider = getDaemonClient;
 export function setDarwinClientProviderForTests(provider) {
     darwinClientProvider = provider ?? getDaemonClient;
@@ -83,6 +84,14 @@ export function parseRefToken(ref) {
     if (!match)
         return null;
     return { snapshotId: match[1], elementKey: match[2] };
+}
+function semanticRiskLabelsForRecord(record) {
+    return record.platform === 'win32'
+        ? windowsRiskLabels(record.node)
+        : [record.label, record.role];
+}
+function semanticRiskForRecord(record, action) {
+    return reviewSemanticActionRisk({ action, labels: semanticRiskLabelsForRecord(record) });
 }
 function resolveRefRecord(ref) {
     const parsed = parseRefToken(ref);
@@ -551,6 +560,7 @@ export async function handleDarwinSnapshot(args) {
             daemonElementId: el.id,
             role: el.role,
             label,
+            actions,
             isPassword,
             processId: detect.processId ?? pid,
             windowId,
@@ -599,7 +609,7 @@ export async function handleDarwinSnapshot(args) {
     });
 }
 async function executeSemanticAction(input) {
-    const { ref, action, value, allowForegroundFocus = false, verify = true } = input;
+    const { ref, action, value, allowForegroundFocus = false, allowRiskyAction = false, verify = true, } = input;
     if (action === 'setValue' && typeof value !== 'string') {
         return {
             ok: false,
@@ -639,6 +649,33 @@ async function executeSemanticAction(input) {
         };
     }
     const { record } = resolved;
+    if (record.platform === 'darwin' && action !== 'focus' && record.actions && !record.actions.includes(action)) {
+        return {
+            ok: false,
+            payload: {
+                ok: false,
+                code: 'UNSUPPORTED',
+                ref,
+                action,
+                reason: `Action "${action}" is not supported by this macOS element; no user approval can make it executable.`,
+            },
+        };
+    }
+    const risk = semanticRiskForRecord(record, action);
+    if (risk && !allowRiskyAction) {
+        return {
+            ok: false,
+            payload: {
+                ok: false,
+                code: 'REVIEW_REQUIRED',
+                ref,
+                action,
+                risk,
+                reason: risk.reason,
+                next: risk.next,
+            },
+        };
+    }
     if (record.platform === 'win32') {
         const winAction = action;
         const res = await windowsComputerUseProvider.executeAction({
@@ -831,13 +868,14 @@ export function registerSemanticDesktopTools() {
         }
         return jsonText({ ok: false, code: 'UNSUPPORTED', reason: `Unsupported platform: ${process.platform}` }, true);
     }, { title: 'Desktop Accessibility Snapshot', readOnlyHint: true });
-    registerTool('desktop_act', 'Execute a strict accessibility action (`click`, `invoke`, `setValue`, `clear`, `toggle`, `select`, `expandCollapse`, `focus`) on an element `@snapshotId:eN` ref from `desktop_snapshot`. Never takes screenshots, never moves the physical mouse cursor, and fails closed (`STALE_REF` / `BACKGROUND_UNSUPPORTED`) instead of guessing coordinates.', {
+    registerTool('desktop_act', 'Execute a strict accessibility action (`click`, `invoke`, `setValue`, `clear`, `toggle`, `select`, `expandCollapse`, `focus`) on an element `@snapshotId:eN` ref from `desktop_snapshot`. Never takes screenshots, never moves the physical mouse cursor, and fails closed (`STALE_REF` / `BACKGROUND_UNSUPPORTED`) instead of guessing coordinates. Destructive or external-commit element labels pause with `REVIEW_REQUIRED` unless `allowRiskyAction=true`.', {
         type: 'object',
         properties: {
             ref: { type: 'string', description: 'Element ref from desktop_snapshot, e.g. "@s1a2b3:e4".' },
             action: { type: 'string', enum: [...SEMANTIC_ACTIONS], description: 'Semantic action to perform.' },
             value: { type: 'string', description: 'Text/value to write when action is "setValue".' },
             allowForegroundFocus: { type: 'boolean', description: 'Default false. Required to permit action="focus". Does not enable HID mouse/keyboard fallback.' },
+            allowRiskyAction: { type: 'boolean', description: 'Default false. High-risk element labels (delete/remove/reset/send/submit/pay…) return REVIEW_REQUIRED unless the user approved this exact action and the caller sets true.' },
             verify: { type: 'boolean', description: 'Default true. Re-check post-action local control state (redacted for password fields).' },
         },
         required: ['ref', 'action'],
@@ -853,11 +891,12 @@ export function registerSemanticDesktopTools() {
             action,
             value: args.value,
             allowForegroundFocus: args.allowForegroundFocus === true,
+            allowRiskyAction: args.allowRiskyAction === true,
             verify: args.verify !== false,
         }));
         return jsonText(res.payload, !res.ok);
     }, { title: 'Desktop Accessibility Action', destructiveHint: false });
-    registerTool('desktop_batch', 'Execute up to 20 `desktop_act` steps sequentially in one call (non-transactional; stops on first error by default and never repairs stale refs). Ideal for filling multiple fields + clicking Submit in one round-trip.', {
+    registerTool('desktop_batch', 'Execute up to 20 `desktop_act` steps sequentially in one call (non-transactional; stops on first error by default and never repairs stale refs). Ideal for filling multiple fields + clicking Submit in one round-trip. Preflights every step for destructive/external-commit labels; if any step is unapproved the whole batch aborts with REVIEW_REQUIRED before executing anything. Retry approved steps only via allowRiskySteps=[indices].', {
         type: 'object',
         properties: {
             steps: {
@@ -878,6 +917,11 @@ export function registerSemanticDesktopTools() {
             },
             stopOnError: { type: 'boolean', description: 'Default true. Stop immediately if a step fails.' },
             allowForegroundFocus: { type: 'boolean', description: 'Default false.' },
+            allowRiskySteps: {
+                type: 'array',
+                items: { type: 'integer', minimum: 0 },
+                description: 'Default empty. Step indices the user explicitly approved after a REVIEW_REQUIRED preflight (only those exact steps bypass the risk gate).',
+            },
             verify: { type: 'boolean', description: 'Default true.' },
         },
         required: ['steps'],
@@ -893,8 +937,56 @@ export function registerSemanticDesktopTools() {
         }
         const stopOnError = args.stopOnError !== false;
         const allowForegroundFocus = args.allowForegroundFocus === true;
+        const allowRiskySteps = new Set(Array.isArray(args.allowRiskySteps)
+            ? args.allowRiskySteps.filter((v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < steps.length)
+            : []);
         const verify = args.verify !== false;
         return runSessionSerialized(async () => {
+            const riskCandidates = [];
+            for (let i = 0; i < steps.length; i++) {
+                const step = steps[i];
+                const ref = typeof step?.ref === 'string' ? step.ref.trim() : '';
+                const action = String(step?.action ?? '');
+                if (!SEMANTIC_ACTIONS.includes(action))
+                    continue;
+                const resolved = resolveRefRecord(ref);
+                if (!resolved.ok)
+                    continue;
+                riskCandidates.push({
+                    stepIndex: i,
+                    ref,
+                    action,
+                    labels: semanticRiskLabelsForRecord(resolved.record),
+                });
+            }
+            const blockedRisks = collectUnapprovedBatchRisks(riskCandidates, [...allowRiskySteps]);
+            if (blockedRisks.length > 0) {
+                const first = blockedRisks[0];
+                return jsonText({
+                    ok: false,
+                    code: 'REVIEW_REQUIRED',
+                    stage: 'preflight',
+                    nonTransactional: true,
+                    completedCount: 0,
+                    totalSteps: steps.length,
+                    stepIndex: first.stepIndex,
+                    ref: first.ref,
+                    action: first.action,
+                    risk: first.risk,
+                    risks: blockedRisks.map(({ stepIndex, ref, action, risk }) => ({
+                        stepIndex,
+                        ref,
+                        action,
+                        risk,
+                        reason: risk.reason,
+                        next: risk.next,
+                    })),
+                    reason: first.risk.reason,
+                    next: 'Confirm each risky step with the user, then retry with allowRiskySteps set to only the approved step indices (e.g. ' + JSON.stringify(blockedRisks.map(r => r.stepIndex)) + ').',
+                    results: [],
+                    note: 'Preflight aborted the batch before any step ran. Nothing was executed.',
+                }, true);
+            }
             const results = [];
             let completedCount = 0;
             for (let i = 0; i < steps.length; i++) {
@@ -922,6 +1014,7 @@ export function registerSemanticDesktopTools() {
                     action,
                     value: step.value,
                     allowForegroundFocus,
+                    allowRiskyAction: allowRiskySteps.has(i),
                     verify,
                 });
                 results.push({ stepIndex: i, ...res.payload });

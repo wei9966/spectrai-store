@@ -15,6 +15,7 @@ type SemanticRefRecord = {
     daemonElementId: string;
     role: string;
     label: string;
+    actions?: SemanticAction[];
     isPassword?: boolean;
     processId?: number;
     windowId?: number;
