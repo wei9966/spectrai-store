@@ -626,6 +626,9 @@ Write-Output ('${JSON_MARKER}' + $json)
             ? verifyLocalText(raw.ok ? options : { ...options, strictRef: true }, element, raw)
             : undefined;
         delete raw.afterValue;
+        // A cached snapshot can contain the very same text, including in its raw UIA properties.
+        const targetInfo = isTextAction(options.action) && (options.requireBackground || element.isPassword || raw.method === 'win32.WM_SETTEXT')
+            ? {} : { element, target: element };
         if (!raw.ok) {
             const code = mapRawFailureCode(raw);
             return {
@@ -639,8 +642,7 @@ Write-Output ('${JSON_MARKER}' + $json)
                 ...(localText?.attempted && localText.passed
                     ? { verification: { attempted: true, passed: true, method: localText.method } } : {}),
                 message: raw.reason || raw.unsupportedReason || 'Windows provider action failed.',
-                element,
-                target: element,
+                ...targetInfo,
                 capabilityReport: this.getCapabilityReport(element),
                 failure: failure(code, raw.reason || raw.unsupportedReason || 'Windows provider action failed.', raw.visionFallbackNeeded ? 'vision' : raw.requiresForeground ? 'foreground' : undefined, element.capabilities),
                 raw,
@@ -659,8 +661,7 @@ Write-Output ('${JSON_MARKER}' + $json)
                 foregroundBefore,
                 foregroundAfter,
                 message: verification.reason || 'Post-action UIA verification failed.',
-                element,
-                target: element,
+                ...targetInfo,
                 verification,
                 capabilityReport: this.getCapabilityReport(element),
                 failure: failure('verification_failed', verification.reason || 'Post-action UIA verification failed.', 'foreground', element.capabilities),
@@ -676,8 +677,7 @@ Write-Output ('${JSON_MARKER}' + $json)
             foregroundBefore,
             foregroundAfter,
             message: options.action + ' completed via ' + (method ?? 'unknown'),
-            element,
-            target: element,
+            ...targetInfo,
             verification,
             capabilityReport: this.getCapabilityReport(element),
             raw,
@@ -777,7 +777,7 @@ Write-Output ('${JSON_MARKER}' + $json)
             if (isTextAction(options.action)) {
                 // The mapper trims strings and can derive text from the label. Only
                 // the actual Value property can witness a clear (including literal "").
-                return verifyUiaValue(options, after.isPassword ? undefined : after.raw?.Value ?? after.value, 'uia_value_reread');
+                return verifyUiaValue(options, after.isPassword ? undefined : after.raw?.Value ?? after.raw?.value, 'uia_value_reread');
             }
             if (options.action === 'select') {
                 return { attempted: true, passed: after.isSelected === true || after.hasKeyboardFocus === true, method: 'uia_selection_reread', reason: after.isSelected || after.hasKeyboardFocus ? undefined : 'selection_state_not_confirmed', selected: after.isSelected === true || after.hasKeyboardFocus === true, before, after };

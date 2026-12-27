@@ -21,6 +21,23 @@ test('the Windows-only isolated tool accepts only replacements, not an existing 
   assert.deepEqual(Object.keys(tool!.inputSchema.properties), ['edits'])
 })
 
+test('a restricted PowerShell process stays restricted and reports only a policy code', {
+  skip: process.env.CLAW_TEST_ISOLATED_NOTEPAD !== '1' || process.platform !== 'win32',
+}, async () => {
+  const previous = process.env.PSExecutionPolicyPreference
+  try {
+    process.env.PSExecutionPolicyPreference = 'Restricted'
+    const r = await isolatedNotepad({ edits: ['policy test'] })
+    assert.equal(r.isError, true)
+    assert.deepEqual(JSON.parse(r.content[0].text!), {
+      ok: false, code: 'ISOLATED_SCRIPT_BLOCKED', retryable: false, fallback: 'none',
+    })
+  } finally {
+    if (previous === undefined) delete process.env.PSExecutionPolicyPreference
+    else process.env.PSExecutionPolicyPreference = previous
+  }
+})
+
 test('real isolated classic Notepad verifies replacements, empty text and UTF-16 without leaking contents', {
   skip: process.env.CLAW_TEST_ISOLATED_NOTEPAD !== '1' || process.platform !== 'win32',
 }, async () => {

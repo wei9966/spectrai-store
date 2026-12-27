@@ -145,6 +145,12 @@ if (Match-Edit '') { throw 'missing buffer' }
     assert.equal(cleared.verification?.actualValue, '')
     const legacy = await run({ ...uia, afterValue: 'fixture' }, { value: 'fixture', strictRef: false, requireBackground: false })
     assert.equal(legacy.verification?.actualValue, 'fixture')
+    element.value = 'trimmed'
+    element.raw = { value: ' trimmed ' }
+    assert.equal((await run({ ...uia, localObserved: false }, { value: 'trimmed' })).ok, false)
+    assert.equal((await run({ ...uia, localObserved: false }, { value: ' trimmed ' })).ok, true)
+    element.value = undefined
+    element.raw = {}
     element.name = 'label'
     assert.equal((await run({ ...uia, localObserved: false }, { value: 'label' })).ok, false)
     assert.equal((await run({ ...uia, localObserved: false }, { action: 'clear' })).ok, false)

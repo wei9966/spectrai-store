@@ -28,7 +28,15 @@ export async function isolatedNotepad(args) {
         // Do not put document contents in the command line or generate PowerShell from input.
         const input = edits.map(s => Buffer.from(s.replace(/\r\n?|\n/g, '\r\n'), 'utf16le').toString('base64'));
         const data = await new Promise((resolve, reject) => {
-            const proc = execFile(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', helper], { windowsHide: true, timeout: 15000, maxBuffer: 16384, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
+            const proc = execFile(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', helper], { windowsHide: true, timeout: 15000, maxBuffer: 16384, encoding: 'utf8' }, (error, stdout, stderr) => {
+                if (!error)
+                    return resolve(stdout);
+                // Respect execution policy; never return raw stderr, paths or document text.
+                if (/PSSecurityException|SecurityError:.*UnauthorizedAccess/s.test(stderr)) {
+                    return reject(new Error('ISOLATED_SCRIPT_BLOCKED'));
+                }
+                reject(error);
+            });
             proc.stdin.on('error', reject);
             proc.stdin.end(JSON.stringify(input));
         });
@@ -40,8 +48,9 @@ export async function isolatedNotepad(args) {
         }
         return result(receipt);
     }
-    catch {
-        return fail('ISOLATED_WORKER_FAILED');
+    catch (error) {
+        return fail(error instanceof Error && error.message === 'ISOLATED_SCRIPT_BLOCKED'
+            ? 'ISOLATED_SCRIPT_BLOCKED' : 'ISOLATED_WORKER_FAILED');
     }
     finally {
         running = false;

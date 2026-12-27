@@ -854,7 +854,7 @@ Write-Output ('${JSON_MARKER}' + $json)
       if (isTextAction(options.action)) {
         // The mapper trims strings and can derive text from the label. Only
         // the actual Value property can witness a clear (including literal "").
-        return verifyUiaValue(options, after.isPassword ? undefined : after.raw?.Value ?? after.value, 'uia_value_reread')
+        return verifyUiaValue(options, after.isPassword ? undefined : after.raw?.Value ?? after.raw?.value, 'uia_value_reread')
       }
       if (options.action === 'select') {
         return { attempted: true, passed: after.isSelected === true || after.hasKeyboardFocus === true, method: 'uia_selection_reread', reason: after.isSelected || after.hasKeyboardFocus ? undefined : 'selection_state_not_confirmed', selected: after.isSelected === true || after.hasKeyboardFocus === true, before, after }

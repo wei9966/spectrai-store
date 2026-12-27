@@ -37,7 +37,9 @@ function fixture(t) {
 }
 describe('Windows in-place text verification', { skip: process.platform !== 'win32' }, () => {
     it('uses only the native comparison for a Document/Edit, even when UIA Value is empty', async (t) => {
-        const { run, find } = fixture(t);
+        const { run, find, element } = fixture(t);
+        element.value = value;
+        element.raw = { Value: value };
         for (const action of ['setValue', 'type', 'clear']) {
             const res = await run({ ...native, localObserved: true, afterValue: '' }, { action });
             assert.equal(res.ok, true);
@@ -137,6 +139,12 @@ if (Match-Edit '') { throw 'missing buffer' }
         assert.equal(cleared.verification?.actualValue, '');
         const legacy = await run({ ...uia, afterValue: 'fixture' }, { value: 'fixture', strictRef: false, requireBackground: false });
         assert.equal(legacy.verification?.actualValue, 'fixture');
+        element.value = 'trimmed';
+        element.raw = { value: ' trimmed ' };
+        assert.equal((await run({ ...uia, localObserved: false }, { value: 'trimmed' })).ok, false);
+        assert.equal((await run({ ...uia, localObserved: false }, { value: ' trimmed ' })).ok, true);
+        element.value = undefined;
+        element.raw = {};
         element.name = 'label';
         assert.equal((await run({ ...uia, localObserved: false }, { value: 'label' })).ok, false);
         assert.equal((await run({ ...uia, localObserved: false }, { action: 'clear' })).ok, false);

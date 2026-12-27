@@ -32,7 +32,14 @@ export async function isolatedNotepad(args: Record<string, unknown>): Promise<Ca
     const data = await new Promise<string>((resolve, reject) => {
       const proc = execFile(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', helper],
         { windowsHide: true, timeout: 15000, maxBuffer: 16384, encoding: 'utf8' },
-        (error, stdout) => error ? reject(error) : resolve(stdout))
+        (error, stdout, stderr) => {
+          if (!error) return resolve(stdout)
+          // Respect execution policy; never return raw stderr, paths or document text.
+          if (/PSSecurityException|SecurityError:.*UnauthorizedAccess/s.test(stderr)) {
+            return reject(new Error('ISOLATED_SCRIPT_BLOCKED'))
+          }
+          reject(error)
+        })
       proc.stdin!.on('error', reject)
       proc.stdin!.end(JSON.stringify(input))
     })
@@ -43,8 +50,9 @@ export async function isolatedNotepad(args: Record<string, unknown>): Promise<Ca
         verified: receipt.verified, cleaned: receipt.cleaned, retryable: false, fallback: 'none' })
     }
     return result(receipt)
-  } catch {
-    return fail('ISOLATED_WORKER_FAILED')
+  } catch (error) {
+    return fail(error instanceof Error && error.message === 'ISOLATED_SCRIPT_BLOCKED'
+      ? 'ISOLATED_SCRIPT_BLOCKED' : 'ISOLATED_WORKER_FAILED')
   } finally {
     running = false
   }

@@ -266,7 +266,7 @@ public sealed class ScratchPad {
         } catch (InvalidOperationException e) { code = e.Message; }
           catch { code = "ISOLATED_WORKER_FAILED"; }
         finally { Clean(); elapsedMs = timer.ElapsedMilliseconds; }
-        if (!cleaned) code = "CLEANUP_UNVERIFIED";
+        if (!cleaned && code == null) code = "CLEANUP_UNVERIFIED";
         ok = code == null && isolated && verified == inputs.Length && cleaned;
     }
 
