@@ -184,6 +184,8 @@ export interface CapabilityReport {
 
 export type FailureCode =
   | 'background_unsafe_target'
+  | 'foreground_changed'
+  | 'foreground_unverified'
   | 'unsupported'
   | 'requires_foreground'
   | 'vision_fallback_needed'

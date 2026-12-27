@@ -175,6 +175,21 @@ describe('semantic-desktop-tools unit tests', () => {
             }
             response = { ok: true, method: 'uia.InvokePattern', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 11, fgAfterPid: 12 };
             assert.equal(JSON.parse((await batch()).content[0].text).completedCount, 2);
+            // Neither the user's switch to another app nor a modal of the active target is a takeover.
+            for (const before of [{ fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterPid: 88 }, { fgBeforeHwnd: 101, fgBeforePid: 42, fgAfterPid: 42 }]) {
+                response = { ok: true, method: 'uia.InvokePattern', ...before, fgAfterHwnd: 222 };
+                const current = JSON.parse((await batch()).content[0].text);
+                assert.equal(current.completedCount, 2);
+                assert.equal(current.results[0].foregroundChanged, true);
+                assert.equal(current.results[0].targetActivated, false);
+            }
+            response = { ok: false, failureCode: 'stale_ref', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 101, fgAfterPid: 42 };
+            assert.equal(JSON.parse((await callTool('desktop_act', step)).content[0].text).code, 'STALE_REF');
+            response = { ok: true, method: 'uia.InvokePattern', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 0, fgAfterPid: 0 };
+            const unknown = JSON.parse((await batch()).content[0].text);
+            assert.equal(unknown.code, 'FOREGROUND_UNVERIFIED');
+            assert.equal(unknown.results.length, 1);
+            assert.equal(unknown.effect, 'possible');
         });
     });
     it('requires explicit target instead of scanning whole desktop when snapshot args are omitted on win32', async () => {

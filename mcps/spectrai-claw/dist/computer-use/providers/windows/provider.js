@@ -61,6 +61,8 @@ function psBase64Utf8(value) {
 function mapRawFailureCode(raw) {
     switch (raw.failureCode) {
         case 'background_unsafe_target': return 'background_unsafe_target';
+        case 'foreground_changed': return 'foreground_changed';
+        case 'foreground_unverified': return 'foreground_unverified';
         case 'stale_ref': return 'stale_ref';
         case 'window_gone': return 'window_gone';
         case 'window_minimized': return 'window_minimized';
@@ -537,10 +539,21 @@ Write-Output ('${JSON_MARKER}' + $json)
         const foregroundChanged = (foregroundBefore && foregroundAfter)
             ? foregroundBefore.handle !== foregroundAfter.handle
             : undefined;
-        if (options.requireBackground && foregroundChanged) {
-            raw.ok = false;
-            raw.failureCode = 'execution_failed';
-            raw.reason = 'Foreground changed during background action. The action may have run; do not retry or switch to foreground.';
+        // A focus change alone is not evidence of takeover: the user can switch apps
+        // while we resolve a stale ref, and an already active app can open a dialog.
+        if (raw.ok && options.requireBackground) {
+            const target = element.rootWindowHandle || element.nativeWindowHandle;
+            if (!foregroundBefore?.processId || !foregroundAfter?.processId || !element.processId) {
+                raw.ok = false;
+                raw.failureCode = 'foreground_unverified';
+                raw.reason = '无法核实操作前后焦点。动作可能已执行，已停止，禁止重试或切到前台。';
+            }
+            else if (foregroundChanged && (foregroundAfter.handle === target ||
+                (foregroundAfter.processId === element.processId && foregroundBefore.processId !== element.processId))) {
+                raw.ok = false;
+                raw.failureCode = 'foreground_changed';
+                raw.reason = '后台操作期间目标获得前台焦点。动作可能已执行，已停止，禁止重试或切到前台。';
+            }
         }
         if (!raw.ok) {
             const code = mapRawFailureCode(raw);
@@ -1260,6 +1273,10 @@ try {
     }
   }
   $fgAfter = Read-ForegroundInfo
+  if ($result.ok -and $strictNoFallback -and $fgAfter.hwnd -eq 0) {
+    Start-Sleep -Milliseconds 30
+    $fgAfter = Read-ForegroundInfo
+  }
   $result.fgAfterHwnd = $fgAfter.hwnd
   $result.fgAfterPid = $fgAfter.pid
   $result.fgAfterTitle = $fgAfter.title

@@ -242,6 +242,8 @@ export function buildWindowsSnapshotView(roots, snapshotId, interactiveOnly) {
 function mapWinFailureCode(result) {
     switch (result.failure?.code) {
         case 'background_unsafe_target': return 'BACKGROUND_UNSAFE_TARGET';
+        case 'foreground_changed': return 'FOREGROUND_CHANGED';
+        case 'foreground_unverified': return 'FOREGROUND_UNVERIFIED';
         case 'stale_ref': return 'STALE_REF';
         case 'window_gone': return 'WINDOW_GONE';
         case 'window_minimized': return 'WINDOW_MINIMIZED';
@@ -689,16 +691,6 @@ async function executeSemanticAction(input) {
             allowForegroundFocus,
             verify,
         });
-        if (action !== 'focus' && res.foregroundChanged) {
-            return {
-                ok: false,
-                payload: {
-                    ok: false, code: 'FOREGROUND_CHANGED', ref, action, method: res.method,
-                    foregroundChanged: true, effect: 'possible', retryable: false,
-                    reason: '后台操作期间前台窗口发生变化，动作可能已执行。已停止，禁止重试或转用前台输入。',
-                },
-            };
-        }
         if (!res.ok) {
             const code = mapWinFailureCode(res);
             return {
@@ -712,6 +704,8 @@ async function executeSemanticAction(input) {
                     requiresForeground: Boolean(res.requiresForeground),
                     ...(res.foregroundChanged !== undefined ? { foregroundChanged: res.foregroundChanged } : {}),
                     ...(code === 'BACKGROUND_UNSAFE_TARGET' ? { retryable: false, effect: 'none' } : {}),
+                    ...(code === 'FOREGROUND_CHANGED' || code === 'FOREGROUND_UNVERIFIED'
+                        ? { retryable: false, effect: 'possible' } : {}),
                     reason: res.message || res.failure?.reason || 'Action failed.',
                     ...(code === 'STALE_REF' ? { next: 'Call desktop_snapshot to refresh refs.' } : {}),
                 },
@@ -735,6 +729,7 @@ async function executeSemanticAction(input) {
                 method: res.method,
                 requiresForeground: Boolean(res.requiresForeground),
                 ...(res.foregroundChanged !== undefined ? { foregroundChanged: res.foregroundChanged } : {}),
+                ...(action !== 'focus' && res.foregroundChanged ? { targetActivated: false } : {}),
                 verification: {
                     status,
                     method: v?.method,
@@ -1033,7 +1028,7 @@ export function registerSemanticDesktopTools() {
                 if (res.ok) {
                     completedCount++;
                 }
-                else if (res.payload.code === 'FOREGROUND_CHANGED' || res.payload.code === 'BACKGROUND_UNSAFE_TARGET') {
+                else if (res.payload.retryable === false) {
                     // A safety stop is not a recoverable per-step error, even with stopOnError=false.
                     return jsonText({
                         ...res.payload, nonTransactional: true, completedCount, totalSteps: steps.length,
