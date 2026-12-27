@@ -173,6 +173,12 @@ Windows 端为纯 Node 实现，工具直接经 PowerShell + UIA 操作，无 da
 - ref 仍必须 fresh（原 5 分钟快照规则不变）；macOS strictBackground 的标签校验改为精确匹配，按钮从 `Continue` 变为 `Continue and Pay` 会直接判 stale 而不是执行。
 - 仅覆盖有副作用的语义动作，不拦 `setValue` / `clear`；这是本地词法启发式，不是远端模型安全评审。
 
+### Windows 语义动作速度/准确率
+
+- `toggle` / `expandCollapse` 验证改为对比**本次动作派发前实时读到的状态**，同一快照 ref 连续操作不再每隔一次误报 `VERIFICATION_FAILED`。
+- 动作后不再固定睡 30ms：状态首次读取即达预期时直接返回，未达预期每 5ms 重读，最长等 180ms；同步控件更快、慢控件更稳。
+- MCP 启动时在后台预热 `Win32Semantic2` C# 动作助手，避免首次 `desktop_act` 再付一次约 2s 的 Add-Type 冷启动。
+
 ## daemon 管理
 
 - 自动拉起：`DaemonLifecycle.ensure()` 会先尝试连接，失败时自动 spawn daemon。
