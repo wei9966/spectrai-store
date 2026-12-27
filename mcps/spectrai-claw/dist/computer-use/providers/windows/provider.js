@@ -710,12 +710,12 @@ Write-Output ('${JSON_MARKER}' + $json)
                 return { attempted: true, passed: after.hasKeyboardFocus === true, method: 'uia_focus_reread', reason: after.hasKeyboardFocus ? undefined : 'focus_state_not_confirmed', before, after };
             }
             if (options.action === 'toggle') {
-                const beforeState = before?.toggleState ?? '';
+                const beforeState = raw?.beforeToggle || before?.toggleState || '';
                 const afterState = after.toggleState ?? '';
                 return { attempted: true, passed: Boolean(afterState) && (!beforeState || beforeState !== afterState), method: 'uia_toggle_reread', reason: Boolean(afterState) && (!beforeState || beforeState !== afterState) ? undefined : 'toggle_state_unchanged_or_unobservable', before, after };
             }
             if (options.action === 'expandCollapse') {
-                const beforeState = before?.expandCollapseState ?? '';
+                const beforeState = raw?.beforeExpand || before?.expandCollapseState || '';
                 const afterState = after.expandCollapseState ?? '';
                 return { attempted: true, passed: Boolean(afterState) && (!beforeState || beforeState !== afterState), method: 'uia_expandcollapse_reread', reason: Boolean(afterState) && (!beforeState || beforeState !== afterState) ? undefined : 'expand_collapse_state_unchanged_or_unobservable', before, after };
             }
@@ -793,6 +793,7 @@ Write-Output ('${JSON_MARKER}' + (@{ ok = $true; method = 'sendKeysForeground'; 
         const strictNoFallback = strictRef || options.requireBackground === true;
         const allowFallback = !strictNoFallback && options.allowFallback === true;
         const allowForegroundFocus = options.allowForegroundFocus === true;
+        const verifyEnabled = options.verify !== false;
         const rootWindowHandle = Math.trunc(sn(element.rootWindowHandle ?? (element.path.length <= 1 ? element.nativeWindowHandle : 0), 0));
         const script = `
 if (-not ('Win32Semantic2' -as [type])) {
@@ -824,6 +825,7 @@ $strictRef = ${psBool(strictRef)}
 $strictNoFallback = ${psBool(strictNoFallback)}
 $allowFallback = ${psBool(allowFallback)}
 $allowForegroundFocus = ${psBool(allowForegroundFocus)}
+$verifyEnabled = ${psBool(verifyEnabled)}
 $result = @{
   ok = $false; method = ''; reason = ''; failureCode = ''; action = $actionKind
   requiresForeground = $false; visionFallbackNeeded = $false; unsupportedReason = ''
@@ -1077,28 +1079,35 @@ function Read-LocalPostState {
 # slow controls get more than the old single 30ms read.
 function Wait-LocalPostState {
   param([Windows.Automation.AutomationElement]$el)
-  $deadline = [DateTime]::UtcNow.AddMilliseconds(180)
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
   while ($true) {
+    if ($clock.ElapsedMilliseconds -ge 180) { return }
     Read-LocalPostState $el
-    if (-not $result.localObserved) { return }
-    $ready = $true
-    if ($meta.IsPassword -and ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type')) {
-      return
-    } elseif ($actionKind -eq 'type') {
-      return
-    } elseif ($actionKind -eq 'setValue' -or $actionKind -eq 'clear') {
-      $ready = ($result.afterValue -ceq $targetText)
-    } elseif ($actionKind -eq 'toggle') {
-      $ready = [string]::IsNullOrEmpty($result.beforeToggle) -or ($result.afterToggle -cne $result.beforeToggle)
-    } elseif ($actionKind -eq 'expandCollapse') {
-      $ready = [string]::IsNullOrEmpty($result.beforeExpand) -or ($result.afterExpand -cne $result.beforeExpand)
-    } elseif ($actionKind -eq 'select') {
-      $ready = ($result.afterSelected -eq 'True') -or ($result.afterFocus -eq 'True')
-    } elseif ($actionKind -eq 'focus') {
-      $ready = ($result.afterFocus -eq 'True')
+    $ready = $false
+    if ($result.localObserved) {
+      if ($meta.IsPassword -and ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type')) {
+        return
+      } elseif ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type') {
+        $ready = ($result.afterValue -ceq $targetText) -or ((-not $strictRef) -and $targetText.Length -gt 0 -and $result.afterValue.Contains($targetText))
+      } elseif ($actionKind -eq 'toggle') {
+        $observable = -not [string]::IsNullOrEmpty($result.afterToggle)
+        $ready = $observable -and ([string]::IsNullOrEmpty($result.beforeToggle) -or ($result.afterToggle -cne $result.beforeToggle))
+      } elseif ($actionKind -eq 'expandCollapse') {
+        $observable = -not [string]::IsNullOrEmpty($result.afterExpand)
+        $ready = $observable -and ([string]::IsNullOrEmpty($result.beforeExpand) -or ($result.afterExpand -cne $result.beforeExpand))
+      } elseif ($actionKind -eq 'select') {
+        $ready = ($result.afterSelected -eq 'True') -or ($result.afterFocus -eq 'True')
+      } elseif ($actionKind -eq 'focus') {
+        $ready = ($result.afterFocus -eq 'True')
+      } else {
+        $ready = $true
+      }
     }
-    if ($ready -or [DateTime]::UtcNow -ge $deadline) { return }
-    Start-Sleep -Milliseconds 5
+    if ($ready) { return }
+    $remaining = 180 - $clock.ElapsedMilliseconds
+    if ($remaining -le 0) { return }
+    $sleepMs = [int][Math]::Min(5, [Math]::Max(1, [Math]::Ceiling($remaining)))
+    Start-Sleep -Milliseconds $sleepMs
   }
 }
 
@@ -1111,7 +1120,7 @@ try {
   $script:candidates = @()
   $script:seen = @{}
   $best = Resolve-Target
-  if ($null -ne $best -and ($actionKind -eq 'toggle' -or $actionKind -eq 'expandCollapse')) { Read-PreActionState $best }
+  if ($verifyEnabled -and $null -ne $best -and ($actionKind -eq 'toggle' -or $actionKind -eq 'expandCollapse')) { Read-PreActionState $best }
   if ($null -eq $best) {
     if (-not $result.reason) { $result.reason = 'uia_element_not_found' }
   } elseif ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type') {
@@ -1219,7 +1228,11 @@ try {
   }
 
   if ($result.ok -and $null -ne $best) {
-    if ($actionKind -ne 'invoke' -and $actionKind -ne 'click' -and $actionKind -ne 'clickFallback') {
+    if ($actionKind -eq 'invoke' -or $actionKind -eq 'click' -or $actionKind -eq 'clickFallback') {
+      # Click handlers can activate the target asynchronously; keep the short
+      # settle so foregroundChanged is observed reliably.
+      Start-Sleep -Milliseconds 30
+    } elseif ($verifyEnabled) {
       Wait-LocalPostState $best
     }
   }

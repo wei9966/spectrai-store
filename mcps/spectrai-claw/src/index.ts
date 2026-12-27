@@ -16,6 +16,7 @@ const server = new Server(
   { name: 'spectrai-claw', version: '0.5.2' },
   { capabilities: { tools: {} } },
 )
+let sawToolRequest = false
 
 // Register built-in ping tool for connectivity verification
 registerTool(
@@ -37,6 +38,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 })
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  sawToolRequest = true
   const { name, arguments: args, _meta } = request.params
   return await runWithToolCallContext(contextFromMeta(_meta), () =>
     callTool(name, (args ?? {}) as Record<string, unknown>),
@@ -52,9 +54,15 @@ async function main() {
   registerBrowserComputerUseTools()
 
   // Only bootstrap PersistentShell on Windows — macOS uses DarwinHelper instead.
-  // Warm the action C# helper in the background so the first desktop_act is not cold.
+  // Warm the action C# helper once idle so a first-call desktop_snapshot does not
+  // sit behind warmup in PersistentShell's serial queue.
   if (process.platform === 'win32') {
-    shell.start().then(() => windowsComputerUseProvider.warmUp()).catch(() => {})
+    shell.start().catch(() => {})
+    const warmTimer = setTimeout(() => {
+      if (sawToolRequest) return
+      windowsComputerUseProvider.warmUp().catch(() => {})
+    }, 2500)
+    warmTimer.unref?.()
   }
   const transport = new StdioServerTransport()
   await server.connect(transport)
