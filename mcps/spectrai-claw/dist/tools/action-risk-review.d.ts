@@ -22,4 +22,30 @@ export interface SemanticActionRiskInput {
     /** User-visible accessible names plus automation ids, in priority order. */
     labels: Array<string | undefined | null>;
 }
+export interface WindowsRiskLabelNode {
+    name?: string;
+    label?: string;
+    automationId?: string;
+    text?: string;
+    value?: string;
+}
+/**
+ * Accessible labels for Windows nodes. `text` is often UIA `ValuePattern`
+ * data (e.g. a filename in a ComboBox), so it only counts when it is not the
+ * control's value — otherwise `how-to-delete-a-folder.txt` would turn an
+ * ordinary expand into REVIEW_REQUIRED.
+ */
+export declare function windowsRiskLabels(node: WindowsRiskLabelNode): Array<string | undefined>;
 export declare function reviewSemanticActionRisk(input: SemanticActionRiskInput): SemanticActionRisk | null;
+export interface BatchRiskCandidate {
+    stepIndex: number;
+    action: string;
+    labels: Array<string | undefined | null>;
+}
+/**
+ * Every unapproved risky step, in order. Approving one step must never
+ * green-light a different risky step in the same batch.
+ */
+export declare function collectUnapprovedBatchRisks<T extends BatchRiskCandidate>(candidates: T[], approvedStepIndexes: readonly number[]): Array<T & {
+    risk: SemanticActionRisk;
+}>;

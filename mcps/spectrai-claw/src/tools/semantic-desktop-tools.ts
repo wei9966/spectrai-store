@@ -20,7 +20,7 @@ import { getDaemonClient } from '../helpers/DarwinHelper.js'
 import type { DaemonClient } from '../helpers/DaemonClient.js'
 import { DaemonError } from '../helpers/ipc/protocol.js'
 import type { CallToolResult } from '../types/index.js'
-import { reviewSemanticActionRisk } from './action-risk-review.js'
+import { collectUnapprovedBatchRisks, reviewSemanticActionRisk, windowsRiskLabels } from './action-risk-review.js'
 
 let darwinClientProvider: () => Promise<Pick<DaemonClient, 'call'>> = getDaemonClient
 
@@ -58,6 +58,7 @@ type SemanticRefRecord =
       daemonElementId: string
       role: string
       label: string
+      actions?: SemanticAction[]
       isPassword?: boolean
       processId?: number
       windowId?: number
@@ -139,11 +140,14 @@ export function parseRefToken(ref: string): { snapshotId: string; elementKey: st
   return { snapshotId: match[1], elementKey: match[2] }
 }
 
-function semanticRiskForRecord(record: SemanticRefRecord, action: SemanticAction) {
-  const labels = record.platform === 'win32'
-    ? [record.node.name, record.node.text, record.node.automationId]
+function semanticRiskLabelsForRecord(record: SemanticRefRecord): Array<string | undefined> {
+  return record.platform === 'win32'
+    ? windowsRiskLabels(record.node)
     : [record.label, record.role]
-  return reviewSemanticActionRisk({ action, labels })
+}
+
+function semanticRiskForRecord(record: SemanticRefRecord, action: SemanticAction) {
+  return reviewSemanticActionRisk({ action, labels: semanticRiskLabelsForRecord(record) })
 }
 
 function resolveRefRecord(ref: string): {
@@ -671,6 +675,7 @@ export async function handleDarwinSnapshot(args: Record<string, unknown>): Promi
       daemonElementId: el.id,
       role: el.role,
       label,
+      actions,
       isPassword,
       processId: detect.processId ?? pid,
       windowId,
@@ -781,6 +786,19 @@ async function executeSemanticAction(input: {
   }
 
   const { record } = resolved
+
+  if (record.platform === 'darwin' && action !== 'focus' && record.actions && !record.actions.includes(action)) {
+    return {
+      ok: false,
+      payload: {
+        ok: false,
+        code: 'UNSUPPORTED',
+        ref,
+        action,
+        reason: `Action "${action}" is not supported by this macOS element; no user approval can make it executable.`,
+      },
+    }
+  }
 
   const risk = semanticRiskForRecord(record, action)
   if (risk && !allowRiskyAction) {
@@ -1041,7 +1059,7 @@ export function registerSemanticDesktopTools(): void {
 
   registerTool(
     'desktop_batch',
-    'Execute up to 20 `desktop_act` steps sequentially in one call (non-transactional; stops on first error by default and never repairs stale refs). Ideal for filling multiple fields + clicking Submit in one round-trip. Preflights every step for destructive/external-commit labels and aborts the whole batch with REVIEW_REQUIRED before executing anything unless `allowRiskyAction=true`.',
+    'Execute up to 20 `desktop_act` steps sequentially in one call (non-transactional; stops on first error by default and never repairs stale refs). Ideal for filling multiple fields + clicking Submit in one round-trip. Preflights every step for destructive/external-commit labels; if any step is unapproved the whole batch aborts with REVIEW_REQUIRED before executing anything. Retry approved steps only via allowRiskySteps=[indices].',
     {
       type: 'object',
       properties: {
@@ -1063,7 +1081,11 @@ export function registerSemanticDesktopTools(): void {
         },
         stopOnError: { type: 'boolean', description: 'Default true. Stop immediately if a step fails.' },
         allowForegroundFocus: { type: 'boolean', description: 'Default false.' },
-        allowRiskyAction: { type: 'boolean', description: 'Default false. If any step has a high-risk element label, the whole batch aborts before executing with REVIEW_REQUIRED unless true.' },
+        allowRiskySteps: {
+          type: 'array',
+          items: { type: 'integer', minimum: 0 },
+          description: 'Default empty. Step indices the user explicitly approved after a REVIEW_REQUIRED preflight (only those exact steps bypass the risk gate).',
+        },
         verify: { type: 'boolean', description: 'Default true.' },
       },
       required: ['steps'],
@@ -1080,38 +1102,61 @@ export function registerSemanticDesktopTools(): void {
       }
       const stopOnError = args.stopOnError !== false
       const allowForegroundFocus = args.allowForegroundFocus === true
-      const allowRiskyAction = args.allowRiskyAction === true
+      const allowRiskySteps = new Set<number>(
+        Array.isArray(args.allowRiskySteps)
+          ? args.allowRiskySteps.filter((v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < steps.length)
+          : [],
+      )
       const verify = args.verify !== false
 
       return runSessionSerialized(async () => {
-        if (!allowRiskyAction) {
-          for (let i = 0; i < steps.length; i++) {
-            const step = steps[i] as Record<string, unknown>
-            const ref = typeof step?.ref === 'string' ? step.ref.trim() : ''
-            const action = String(step?.action ?? '') as SemanticAction
-            if (!SEMANTIC_ACTIONS.includes(action)) continue
-            const resolved = resolveRefRecord(ref)
-            if (!resolved.ok) continue
-            const risk = semanticRiskForRecord(resolved.record, action)
-            if (risk) {
-              return jsonText({
-                ok: false,
-                code: 'REVIEW_REQUIRED',
-                stage: 'preflight',
-                nonTransactional: true,
-                completedCount: 0,
-                totalSteps: steps.length,
-                stepIndex: i,
-                ref,
-                action,
-                risk,
-                reason: risk.reason,
-                next: risk.next,
-                results: [],
-                note: 'Preflight aborted the batch before any step ran. Confirm the risky step with the user, then retry with allowRiskyAction=true.',
-              }, true)
-            }
-          }
+        const riskCandidates: Array<{
+          stepIndex: number
+          ref: string
+          action: SemanticAction
+          labels: Array<string | undefined>
+        }> = []
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i] as Record<string, unknown>
+          const ref = typeof step?.ref === 'string' ? step.ref.trim() : ''
+          const action = String(step?.action ?? '') as SemanticAction
+          if (!SEMANTIC_ACTIONS.includes(action)) continue
+          const resolved = resolveRefRecord(ref)
+          if (!resolved.ok) continue
+          riskCandidates.push({
+            stepIndex: i,
+            ref,
+            action,
+            labels: semanticRiskLabelsForRecord(resolved.record),
+          })
+        }
+        const blockedRisks = collectUnapprovedBatchRisks(riskCandidates, [...allowRiskySteps])
+        if (blockedRisks.length > 0) {
+          const first = blockedRisks[0]
+          return jsonText({
+            ok: false,
+            code: 'REVIEW_REQUIRED',
+            stage: 'preflight',
+            nonTransactional: true,
+            completedCount: 0,
+            totalSteps: steps.length,
+            stepIndex: first.stepIndex,
+            ref: first.ref,
+            action: first.action,
+            risk: first.risk,
+            risks: blockedRisks.map(({ stepIndex, ref, action, risk }) => ({
+              stepIndex,
+              ref,
+              action,
+              risk,
+              reason: risk.reason,
+              next: risk.next,
+            })),
+            reason: first.risk.reason,
+            next: 'Confirm each risky step with the user, then retry with allowRiskySteps set to only the approved step indices (e.g. ' + JSON.stringify(blockedRisks.map(r => r.stepIndex)) + ').',
+            results: [],
+            note: 'Preflight aborted the batch before any step ran. Nothing was executed.',
+          }, true)
         }
 
         const results: Record<string, unknown>[] = []
@@ -1143,7 +1188,7 @@ export function registerSemanticDesktopTools(): void {
             action,
             value: step.value,
             allowForegroundFocus,
-            allowRiskyAction,
+            allowRiskyAction: allowRiskySteps.has(i),
             verify,
           })
           results.push({ stepIndex: i, ...res.payload })

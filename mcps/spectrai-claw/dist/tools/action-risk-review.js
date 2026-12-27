@@ -12,6 +12,25 @@ const DESTRUCTIVE_EN = /\b(delete|remove|erase|wipe|purge|uninstall|reset|revoke
 const DESTRUCTIVE_ZH = /删除|移除|清除|清空|格式化|卸载|注销|重置|销毁|擦除|永久删除/;
 const EXTERNAL_EN = /\b(submit|send|publish|pay|purchase|buy|checkout|transfer|subscribe|donate)\b/i;
 const EXTERNAL_ZH = /提交|发送|发布|付款|支付|购买|下单|结账|转账|订阅|确认支付|确认订单/;
+/**
+ * Accessible labels for Windows nodes. `text` is often UIA `ValuePattern`
+ * data (e.g. a filename in a ComboBox), so it only counts when it is not the
+ * control's value — otherwise `how-to-delete-a-folder.txt` would turn an
+ * ordinary expand into REVIEW_REQUIRED.
+ */
+export function windowsRiskLabels(node) {
+    const labels = [node.name, node.label, node.automationId];
+    if (node.text && node.text !== node.value)
+        labels.push(node.text);
+    return labels;
+}
+/** Split `btn_delete`, `deleteButton` and `DeleteID` into word-separated evidence. */
+function humanizeAutomationLabel(raw) {
+    return raw
+        .replace(/[_\-]+/g, ' ')
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+}
 export function reviewSemanticActionRisk(input) {
     if (!RISKY_ACTIONS.has(input.action))
         return null;
@@ -21,8 +40,7 @@ export function reviewSemanticActionRisk(input) {
         const trimmed = raw.trim();
         if (!trimmed)
             continue;
-        // `btn_delete` / `menu-delete` become word-separated so word rules still match.
-        const evidence = trimmed.replace(/[_\-]+/g, ' ');
+        const evidence = humanizeAutomationLabel(trimmed);
         const destructive = DESTRUCTIVE_EN.exec(evidence) ?? DESTRUCTIVE_ZH.exec(evidence);
         if (destructive) {
             return {
@@ -32,7 +50,7 @@ export function reviewSemanticActionRisk(input) {
                 matched: destructive[0],
                 evidence: trimmed,
                 reason: `Semantic action "${input.action}" targets an element labelled "${trimmed}", which the preflight classifies as destructive.`,
-                next: 'Confirm this exact action with the user. If they approve, retry the same ref with allowRiskyAction=true (the ref must still be fresh).',
+                next: 'Confirm this exact action with the user. If they approve, retry this single desktop_act with allowRiskyAction=true (or, in desktop_batch, pass only its step index in allowRiskySteps). The ref must still be fresh.',
             };
         }
         const external = EXTERNAL_EN.exec(evidence) ?? EXTERNAL_ZH.exec(evidence);
@@ -44,9 +62,25 @@ export function reviewSemanticActionRisk(input) {
                 matched: external[0],
                 evidence: trimmed,
                 reason: `Semantic action "${input.action}" targets an element labelled "${trimmed}", which the preflight classifies as committing an external side effect.`,
-                next: 'Confirm sending/publishing/paying with the user. If they approve, retry the same ref with allowRiskyAction=true (the ref must still be fresh).',
+                next: 'Confirm sending/publishing/paying with the user. If they approve, retry this single desktop_act with allowRiskyAction=true (or, in desktop_batch, pass only its step index in allowRiskySteps). The ref must still be fresh.',
             };
         }
     }
     return null;
+}
+/**
+ * Every unapproved risky step, in order. Approving one step must never
+ * green-light a different risky step in the same batch.
+ */
+export function collectUnapprovedBatchRisks(candidates, approvedStepIndexes) {
+    const approved = new Set(approvedStepIndexes);
+    const blocked = [];
+    for (const candidate of candidates) {
+        if (approved.has(candidate.stepIndex))
+            continue;
+        const risk = reviewSemanticActionRisk({ action: candidate.action, labels: candidate.labels });
+        if (risk)
+            blocked.push({ ...candidate, risk });
+    }
+    return blocked;
 }

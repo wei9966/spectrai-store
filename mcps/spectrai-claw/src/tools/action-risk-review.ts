@@ -34,6 +34,34 @@ export interface SemanticActionRiskInput {
   labels: Array<string | undefined | null>
 }
 
+export interface WindowsRiskLabelNode {
+  name?: string
+  label?: string
+  automationId?: string
+  text?: string
+  value?: string
+}
+
+/**
+ * Accessible labels for Windows nodes. `text` is often UIA `ValuePattern`
+ * data (e.g. a filename in a ComboBox), so it only counts when it is not the
+ * control's value — otherwise `how-to-delete-a-folder.txt` would turn an
+ * ordinary expand into REVIEW_REQUIRED.
+ */
+export function windowsRiskLabels(node: WindowsRiskLabelNode): Array<string | undefined> {
+  const labels: Array<string | undefined> = [node.name, node.label, node.automationId]
+  if (node.text && node.text !== node.value) labels.push(node.text)
+  return labels
+}
+
+/** Split `btn_delete`, `deleteButton` and `DeleteID` into word-separated evidence. */
+function humanizeAutomationLabel(raw: string): string {
+  return raw
+    .replace(/[_\-]+/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+}
+
 export function reviewSemanticActionRisk(input: SemanticActionRiskInput): SemanticActionRisk | null {
   if (!RISKY_ACTIONS.has(input.action)) return null
 
@@ -41,8 +69,7 @@ export function reviewSemanticActionRisk(input: SemanticActionRiskInput): Semant
     if (typeof raw !== 'string') continue
     const trimmed = raw.trim()
     if (!trimmed) continue
-    // `btn_delete` / `menu-delete` become word-separated so word rules still match.
-    const evidence = trimmed.replace(/[_\-]+/g, ' ')
+    const evidence = humanizeAutomationLabel(trimmed)
 
     const destructive = DESTRUCTIVE_EN.exec(evidence) ?? DESTRUCTIVE_ZH.exec(evidence)
     if (destructive) {
@@ -53,7 +80,7 @@ export function reviewSemanticActionRisk(input: SemanticActionRiskInput): Semant
         matched: destructive[0],
         evidence: trimmed,
         reason: `Semantic action "${input.action}" targets an element labelled "${trimmed}", which the preflight classifies as destructive.`,
-        next: 'Confirm this exact action with the user. If they approve, retry the same ref with allowRiskyAction=true (the ref must still be fresh).',
+        next: 'Confirm this exact action with the user. If they approve, retry this single desktop_act with allowRiskyAction=true (or, in desktop_batch, pass only its step index in allowRiskySteps). The ref must still be fresh.',
       }
     }
 
@@ -66,10 +93,34 @@ export function reviewSemanticActionRisk(input: SemanticActionRiskInput): Semant
         matched: external[0],
         evidence: trimmed,
         reason: `Semantic action "${input.action}" targets an element labelled "${trimmed}", which the preflight classifies as committing an external side effect.`,
-        next: 'Confirm sending/publishing/paying with the user. If they approve, retry the same ref with allowRiskyAction=true (the ref must still be fresh).',
+        next: 'Confirm sending/publishing/paying with the user. If they approve, retry this single desktop_act with allowRiskyAction=true (or, in desktop_batch, pass only its step index in allowRiskySteps). The ref must still be fresh.',
       }
     }
   }
 
   return null
+}
+
+export interface BatchRiskCandidate {
+  stepIndex: number
+  action: string
+  labels: Array<string | undefined | null>
+}
+
+/**
+ * Every unapproved risky step, in order. Approving one step must never
+ * green-light a different risky step in the same batch.
+ */
+export function collectUnapprovedBatchRisks<T extends BatchRiskCandidate>(
+  candidates: T[],
+  approvedStepIndexes: readonly number[],
+): Array<T & { risk: SemanticActionRisk }> {
+  const approved = new Set(approvedStepIndexes)
+  const blocked: Array<T & { risk: SemanticActionRisk }> = []
+  for (const candidate of candidates) {
+    if (approved.has(candidate.stepIndex)) continue
+    const risk = reviewSemanticActionRisk({ action: candidate.action, labels: candidate.labels })
+    if (risk) blocked.push({ ...candidate, risk })
+  }
+  return blocked
 }
