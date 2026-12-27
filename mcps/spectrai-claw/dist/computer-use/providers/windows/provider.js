@@ -39,7 +39,10 @@ public class Win32Semantic2 {
       if (GetWindowThreadProcessId(root, out rootPid) == 0) return "window_gone";
       var cls = new StringBuilder(128);
       if (GetClassName(root, cls, cls.Capacity) == 0) return "window_gone";
-      if (rootPid != pid || cls.ToString() == "ApplicationFrameWindow" || cls.ToString() == "Windows.UI.Core.CoreWindow") return "hosted_window";
+      // WinForms InvokePattern may also activate an otherwise non-activating form.
+      string windowClass = cls.ToString();
+      if (rootPid != pid || windowClass == "ApplicationFrameWindow" || windowClass == "Windows.UI.Core.CoreWindow" ||
+          windowClass.StartsWith("WindowsForms", StringComparison.OrdinalIgnoreCase)) return "activation_risk";
     }
     if (expectedPid > 0 && pid != expectedPid) return "pid_mismatch";
     if (IsIconic(h)) return "window_minimized";
@@ -940,8 +943,8 @@ function Find-StrictWindowElement([int64]$hwndVal, [int]$expectedPid) {
 
 function Resolve-StrictTarget {
   $winStatus = [Win32Semantic2]::CheckWindow([int64]$meta.RootWindowHandle, [uint32]$meta.ProcessId, ($actionKind -eq 'invoke' -or $actionKind -eq 'click'))
-  if ($winStatus -eq 'hosted_window') {
-    $result.failureCode = 'background_unsafe_target'; $result.reason = 'Hosted window may activate on invoke; not dispatched. Do not retry or switch to physical input.'
+  if ($winStatus -eq 'activation_risk') {
+    $result.failureCode = 'background_unsafe_target'; $result.reason = '此窗口的按钮可能抢占焦点，已在派发前拦截。不要重试或切换前台输入。'
     return $null
   }
   if ($winStatus -ne 'ok') {
