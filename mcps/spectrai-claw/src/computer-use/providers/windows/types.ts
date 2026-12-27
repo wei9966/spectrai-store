@@ -183,6 +183,7 @@ export interface CapabilityReport {
 }
 
 export type FailureCode =
+  | 'background_unsafe_target'
   | 'unsupported'
   | 'requires_foreground'
   | 'vision_fallback_needed'

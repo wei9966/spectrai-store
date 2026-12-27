@@ -44,13 +44,26 @@ public class Win32Semantic2 {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder name, int length);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int n);
-  public static string CheckWindow(long hwndVal, uint expectedPid) {
+  public static string CheckWindow(long hwndVal, uint expectedPid, bool background) {
     if (hwndVal <= 0) return "window_gone";
     IntPtr h = new IntPtr(hwndVal);
     if (!IsWindow(h)) return "window_gone";
     uint pid = 0;
     GetWindowThreadProcessId(h, out pid);
+    if (background) {
+      // UWP may expose either the host HWND or its cross-process CoreWindow.
+      // Invoking the latter can activate the app despite UIA not using HID.
+      IntPtr root = GetAncestor(h, 2); // GA_ROOT
+      if (root == IntPtr.Zero) return "window_gone";
+      uint rootPid;
+      if (GetWindowThreadProcessId(root, out rootPid) == 0) return "window_gone";
+      var cls = new StringBuilder(128);
+      if (GetClassName(root, cls, cls.Capacity) == 0) return "window_gone";
+      if (rootPid != pid || cls.ToString() == "ApplicationFrameWindow" || cls.ToString() == "Windows.UI.Core.CoreWindow") return "hosted_window";
+    }
     if (expectedPid > 0 && pid != expectedPid) return "pid_mismatch";
     if (IsIconic(h)) return "window_minimized";
     return "ok";
@@ -97,6 +110,7 @@ function psBase64Utf8(value: string): string {
 
 function mapRawFailureCode(raw: RawActionResult): FailureCode {
   switch (raw.failureCode) {
+    case 'background_unsafe_target': return 'background_unsafe_target'
     case 'stale_ref': return 'stale_ref'
     case 'window_gone': return 'window_gone'
     case 'window_minimized': return 'window_minimized'
@@ -588,6 +602,11 @@ Write-Output ('${JSON_MARKER}' + $json)
     const foregroundChanged = (foregroundBefore && foregroundAfter)
       ? foregroundBefore.handle !== foregroundAfter.handle
       : undefined
+    if (options.requireBackground && foregroundChanged) {
+      raw.ok = false
+      raw.failureCode = 'execution_failed'
+      raw.reason = 'Foreground changed during background action. The action may have run; do not retry or switch to foreground.'
+    }
     if (!raw.ok) {
       const code = mapRawFailureCode(raw)
       return {
@@ -980,7 +999,11 @@ function Find-StrictWindowElement([int64]$hwndVal, [int]$expectedPid) {
 }
 
 function Resolve-StrictTarget {
-  $winStatus = [Win32Semantic2]::CheckWindow([int64]$meta.RootWindowHandle, [uint32]$meta.ProcessId)
+  $winStatus = [Win32Semantic2]::CheckWindow([int64]$meta.RootWindowHandle, [uint32]$meta.ProcessId, ($actionKind -eq 'invoke' -or $actionKind -eq 'click'))
+  if ($winStatus -eq 'hosted_window') {
+    $result.failureCode = 'background_unsafe_target'; $result.reason = 'Hosted window may activate on invoke; not dispatched. Do not retry or switch to physical input.'
+    return $null
+  }
   if ($winStatus -ne 'ok') {
     if ($winStatus -eq 'pid_mismatch') { $result.failureCode = 'stale_ref'; $result.reason = 'stale_ref:window_pid_mismatch' }
     elseif ($winStatus -eq 'window_minimized') { $result.failureCode = 'window_minimized'; $result.reason = 'window_minimized' }

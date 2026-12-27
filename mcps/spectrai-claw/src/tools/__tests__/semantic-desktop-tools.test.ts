@@ -5,6 +5,7 @@ import { canUseActionInBackground, mapUiaTree } from '../../computer-use/provide
 import { runWithToolCallContext } from '../call-context.js'
 import { callTool, listTools } from '../registry.js'
 import { DaemonError } from '../../helpers/ipc/protocol.js'
+import { shell } from '../../helpers/PersistentShell.js'
 import {
   buildWindowsSnapshotView,
   clearSemanticSnapshotsForSession,
@@ -160,6 +161,43 @@ describe('semantic-desktop-tools unit tests', () => {
       assert.equal(parsedBatch.nonTransactional, true)
       assert.equal(parsedBatch.failedIndex, 0)
       assert.equal(parsedBatch.completedCount, 0)
+    })
+  })
+
+  it('stops on background activation or unsafe hosting, even for verify=false and stopOnError=false', { skip: process.platform !== 'win32' }, async t => {
+    const nodes = mapUiaTree([{
+      Name: 'One', AutomationId: 'num1Button', ControlType: 'ControlType.Button',
+      ProcessId: 42, NativeWindowHandle: 101, IsEnabled: true, Patterns: ['Invoke'], Children: [],
+    }], '101')
+    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes }))
+    let response: Record<string, unknown> = { ok: true, method: 'uia.InvokePattern', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 101, fgAfterPid: 42 }
+    const exec = t.mock.method(shell, 'exec', async () => ({
+      exitCode: 0, stderr: '', stdout: '__SPECTRAI_WINDOWS_PROVIDER_JSON__' + JSON.stringify(response),
+    }))
+    await runWithToolCallContext({ sessionId: 'unit-background' }, async () => {
+      const snap = await callTool('desktop_snapshot', { windowId: 101 })
+      const ref = JSON.parse((snap.content[0] as any).text).elements[0].ref
+      const step = { ref, action: 'invoke' }
+      const single = await callTool('desktop_act', { ...step, verify: false })
+      assert.equal(single.isError, true)
+      assert.equal(JSON.parse((single.content[0] as any).text).code, 'FOREGROUND_CHANGED')
+      const batch = () => callTool('desktop_batch', { steps: [step, step], stopOnError: false })
+      for (const code of ['FOREGROUND_CHANGED', 'BACKGROUND_UNSAFE_TARGET']) {
+        const count = exec.mock.callCount()
+        const result = await batch()
+        const body = JSON.parse((result.content[0] as any).text)
+        assert.equal(result.isError, true)
+        assert.equal(body.code, code)
+        assert.equal(body.retryable, false)
+        assert.equal(body.failedIndex, 0)
+        assert.equal(body.completedCount, 0)
+        assert.equal(body.results.length, 1)
+        assert.equal(exec.mock.callCount(), count + 1)
+        response = { ok: false, failureCode: 'background_unsafe_target', reason: 'hosted' }
+      }
+      response = { ok: true, method: 'uia.InvokePattern', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 11, fgAfterPid: 12 }
+      assert.equal(JSON.parse(((await batch()).content[0] as any).text).completedCount, 2)
     })
   })
 

@@ -154,7 +154,7 @@ export interface CapabilityReport {
     limitations: string[];
     generatedAt: string;
 }
-export type FailureCode = 'unsupported' | 'requires_foreground' | 'vision_fallback_needed' | 'capability' | 'not_found' | 'stale_ref' | 'window_gone' | 'window_minimized' | 'ambiguous_target' | 'permission_denied' | 'invalid_selector' | 'execution_failed' | 'verification_failed';
+export type FailureCode = 'background_unsafe_target' | 'unsupported' | 'requires_foreground' | 'vision_fallback_needed' | 'capability' | 'not_found' | 'stale_ref' | 'window_gone' | 'window_minimized' | 'ambiguous_target' | 'permission_denied' | 'invalid_selector' | 'execution_failed' | 'verification_failed';
 export interface CanonicalFailure {
     code: FailureCode;
     reason: string;
