@@ -3,6 +3,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { registerTool, listTools, callTool } from './tools/registry.js'
+import { registerIsolatedNotepad } from './tools/isolated-notepad.js'
 import { registerDesktopTools } from './tools/desktop-tools.js'
 import { registerSemanticDesktopTools } from './tools/semantic-desktop-tools.js'
 import { registerShellTools } from './tools/shell-tools.js'
@@ -49,6 +50,7 @@ async function main() {
   // Register all tool modules (desktop tools is async for cross-platform dynamic import)
   await registerDesktopTools()
   registerSemanticDesktopTools()
+  registerIsolatedNotepad()
   registerShellTools()
   registerFileTools()
   registerBrowserComputerUseTools()

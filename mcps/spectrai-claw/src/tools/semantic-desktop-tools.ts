@@ -45,12 +45,17 @@ const SEMANTIC_ACTIONS = [
 
 export type SemanticAction = (typeof SEMANTIC_ACTIONS)[number]
 
+type WinInvokeRisk = 'UWP' | 'WinForms'
+
+interface WinSemanticRef {
+  platform: 'win32'
+  ref: string
+  node: WinElementNode
+  invokeRisk?: WinInvokeRisk
+}
+
 type SemanticRefRecord =
-  | {
-      platform: 'win32'
-      ref: string
-      node: WinElementNode
-    }
+  | WinSemanticRef
   | {
       platform: 'darwin'
       ref: string
@@ -277,21 +282,42 @@ export interface CompactSemanticElement {
   actions: SemanticAction[]
 }
 
+const WINDOW_UNAVAILABLE = {
+  retryable: false,
+  next: 'Stop. Do not automatically restore, focus, switch to foreground input, or retry. Ask the user to confirm the intended window is open, visible and not minimized. It can stay in the background.',
+}
+
+// UIA can hint at risk, never certify safety. The provider still checks the live HWND at dispatch.
+function winInvokeRisk(className?: string): WinInvokeRisk | undefined {
+  if (className === 'ApplicationFrameWindow' || className === 'Windows.UI.Core.CoreWindow') return 'UWP'
+  if (/^WindowsForms/i.test(className ?? '')) return 'WinForms'
+}
+
 export function buildWindowsSnapshotView(
   roots: WinElementNode[],
   snapshotId: string,
   interactiveOnly: boolean,
-): { elements: CompactSemanticElement[]; refs: Map<string, SemanticRefRecord> } {
+  rootRef?: WinSemanticRef,
+): { elements: CompactSemanticElement[]; refs: Map<string, SemanticRefRecord>; warnings: string[] } {
   const elements: CompactSemanticElement[] = []
   const refs = new Map<string, SemanticRefRecord>()
+  const warnings: string[] = []
   let counter = 0
+  // A subtree's first node is a control, not the window whose class determines the risk.
+  const subtree = rootRef && rootRef.node.path.length > 1
 
-  const visit = (node: WinElementNode, depth: number): void => {
+  const visit = (node: WinElementNode, depth: number, invokeRisk?: WinInvokeRisk): void => {
     if (shouldKeepWinNode(node, depth, interactiveOnly)) {
       counter++
       const ref = `@${snapshotId}:e${counter}`
       const actions = semanticActionsForWinNode(node)
-      refs.set(ref, { platform: 'win32', ref, node })
+      refs.set(ref, { platform: 'win32', ref, node, invokeRisk })
+      if (depth === 0 && !subtree && node.isOffscreen) {
+        warnings.push(`UIA reports window ${ref} offscreen. ${WINDOW_UNAVAILABLE.next}`)
+      }
+      if (depth === 0 && invokeRisk) {
+        warnings.push(`BACKGROUND_UNSAFE_TARGET: ${invokeRisk} (${ref} and descendants) may take focus. Do not use background click/invoke, retry, focus the window, or switch to foreground input.`)
+      }
       const compact: CompactSemanticElement = {
         ref,
         depth,
@@ -309,19 +335,19 @@ export function buildWindowsSnapshotView(
         ...(node.isSelected !== undefined ? { isSelected: node.isSelected } : {}),
         ...(node.toggleState ? { toggleState: node.toggleState } : {}),
         ...(node.expandCollapseState ? { expandCollapseState: node.expandCollapseState } : {}),
-        actions,
+        actions: invokeRisk ? actions.filter(a => a !== 'click' && a !== 'invoke') : actions,
       }
       elements.push(compact)
     }
     for (const child of node.children) {
-      visit(child, depth + 1)
+      visit(child, depth + 1, invokeRisk)
     }
   }
 
   for (const root of roots) {
-    visit(root, 0)
+    visit(root, 0, subtree ? rootRef.invokeRisk : winInvokeRisk(root.className))
   }
-  return { elements, refs }
+  return { elements, refs, warnings }
 }
 
 function mapWinFailureCode(result: WinActionResult): string {
@@ -346,7 +372,7 @@ async function resolveWindowsTarget(args: Record<string, unknown>): Promise<{
   ok: true
   windowId?: number
   processId?: number
-  rootPath?: number[]
+  rootRef?: WinSemanticRef
   title?: string
   appName?: string
 } | {
@@ -367,7 +393,7 @@ async function resolveWindowsTarget(args: Record<string, unknown>): Promise<{
       ok: true,
       windowId: n.rootWindowHandle ?? resolved.entry.target.windowId,
       processId: n.processId ?? resolved.entry.target.processId,
-      rootPath: n.path,
+      rootRef: resolved.record,
       title: resolved.entry.target.title,
       appName: resolved.entry.target.appName,
     }
@@ -436,6 +462,7 @@ async function resolveWindowsTarget(args: Record<string, unknown>): Promise<{
         ok: false,
         code: 'TARGET_NOT_FOUND',
         reason: `No visible window matched appName="${appName}".`,
+        ...WINDOW_UNAVAILABLE,
         candidates: windows.slice(0, 20).map(w => ({
           windowId: w.handle,
           processId: w.processId,
@@ -487,7 +514,7 @@ async function handleWindowsSnapshot(args: Record<string, unknown>): Promise<Cal
     maxDepth,
     maxNodes,
     strictTarget: true,
-    rootPath: target.rootPath,
+    rootPath: target.rootRef?.node.path,
   })
   const warnings = tree.warnings ?? []
   if (warnings.includes('window_minimized')) {
@@ -495,7 +522,7 @@ async function handleWindowsSnapshot(args: Record<string, unknown>): Promise<Cal
       ok: false,
       code: 'WINDOW_MINIMIZED',
       reason: 'Target window is minimized; UIA controls report offscreen while minimized.',
-      next: 'Restore the window first, then call desktop_snapshot again.',
+      ...WINDOW_UNAVAILABLE,
     }, true)
   }
   if (warnings.includes('window_gone')) {
@@ -503,7 +530,7 @@ async function handleWindowsSnapshot(args: Record<string, unknown>): Promise<Cal
       ok: false,
       code: 'WINDOW_GONE',
       reason: 'Target window no longer exists.',
-      next: 'Call desktop_snapshot without windowId to list open windows.',
+      ...WINDOW_UNAVAILABLE,
     }, true)
   }
   if (warnings.includes('root_ref_stale')) {
@@ -519,12 +546,13 @@ async function handleWindowsSnapshot(args: Record<string, unknown>): Promise<Cal
       ok: false,
       code: 'TARGET_NOT_FOUND',
       reason: 'No UIA tree returned for the target window/process.',
+      ...WINDOW_UNAVAILABLE,
       warnings,
     }, true)
   }
 
   const snapshotId = createSnapshotId()
-  const { elements, refs } = buildWindowsSnapshotView(tree.nodes, snapshotId, interactiveOnly)
+  const { elements, refs, warnings: viewWarnings } = buildWindowsSnapshotView(tree.nodes, snapshotId, interactiveOnly, target.rootRef)
   const firstRoot = tree.nodes[0]
   const resolvedWindowId = target.windowId ?? firstRoot.rootWindowHandle ?? firstRoot.nativeWindowHandle
   const resolvedPid = target.processId ?? firstRoot.processId
@@ -554,7 +582,7 @@ async function handleWindowsSnapshot(args: Record<string, unknown>): Promise<Cal
       ...(target.appName ? { appName: target.appName } : {}),
     },
     truncated: warnings.includes('node_limit_reached') || warnings.includes('tree_budget_exceeded'),
-    warnings,
+    warnings: [...warnings, ...viewWarnings],
     nodeCount: elements.length,
     elements,
   })
@@ -832,8 +860,13 @@ async function executeSemanticAction(input: {
       verify,
     })
 
+    const v = res.verification
+    const isPassword = record.node.isPassword === true
     if (!res.ok) {
       const code = mapWinFailureCode(res)
+      const focusFailure = code === 'FOREGROUND_CHANGED' || code === 'FOREGROUND_UNVERIFIED'
+      const writeVerified = focusFailure && verify && !isPassword && (action === 'setValue' || action === 'clear')
+        && v?.attempted === true && v.passed === true && !v.unobserved
       return {
         ok: false,
         payload: {
@@ -845,16 +878,15 @@ async function executeSemanticAction(input: {
           requiresForeground: Boolean(res.requiresForeground),
           ...(res.foregroundChanged !== undefined ? { foregroundChanged: res.foregroundChanged } : {}),
           ...(code === 'BACKGROUND_UNSAFE_TARGET' ? { retryable: false, effect: 'none' } : {}),
-          ...(code === 'FOREGROUND_CHANGED' || code === 'FOREGROUND_UNVERIFIED'
-            ? { retryable: false, effect: 'possible' } : {}),
+          ...(code === 'WINDOW_MINIMIZED' || code === 'WINDOW_GONE' ? WINDOW_UNAVAILABLE : {}),
+          ...(focusFailure ? { retryable: false, effect: 'possible' } : {}),
+          ...(writeVerified ? { writeVerified: true } : {}),
           reason: res.message || res.failure?.reason || 'Action failed.',
           ...(code === 'STALE_REF' ? { next: 'Call desktop_snapshot to refresh refs.' } : {}),
         },
       }
     }
 
-    const v = res.verification
-    const isPassword = record.node.isPassword === true
     const status = !verify || v?.attempted === false
       ? (v?.unobserved ? 'unobserved_password' : 'skipped')
       : (action === 'click' || action === 'invoke')

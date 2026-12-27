@@ -14,8 +14,11 @@ using System.Runtime.InteropServices;
 public class Win32Semantic2 {
   [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   public static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 Msg, IntPtr wParam, string lParam, UInt32 fuFlags, UInt32 uTimeout, out UIntPtr lpdwResult);
-  [DllImport("user32.dll", SetLastError=true)]
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   public static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 Msg, IntPtr wParam, IntPtr lParam, UInt32 fuFlags, UInt32 uTimeout, out UIntPtr lpdwResult);
+  [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true, CharSet=CharSet.Unicode)]
+  static extern IntPtr SendTextTimeout(IntPtr hWnd, uint msg, IntPtr capacity, [In, Out] StringBuilder buffer, uint flags, uint timeout, out UIntPtr copied);
+  [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr hWnd, int index);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -55,6 +58,33 @@ public class Win32Semantic2 {
     uint pid = 0;
     GetWindowThreadProcessId(h, out pid);
     return pid == expectedPid;
+  }
+  public static bool IsEditChild(long hwnd, long root, uint pid) {
+    if (hwnd == root || !OwnsHwnd(hwnd, pid) || !OwnsHwnd(root, pid)) return false;
+    var h = new IntPtr(hwnd);
+    var parent = new IntPtr(root);
+    var cls = new StringBuilder(128);
+    return GetAncestor(parent, 2) == parent && GetAncestor(h, 2) == parent && // GA_ROOT
+      GetClassName(h, cls, cls.Capacity) != 0 && String.Equals(cls.ToString(), "Edit", StringComparison.OrdinalIgnoreCase);
+  }
+  public static bool EditTextMatches(long hwnd, long root, uint pid, string expected) {
+    if (expected == null || expected.Length > 65535 || !IsEditChild(hwnd, root, pid)) return false;
+    var h = new IntPtr(hwnd);
+    const int WS_CHILD = 0x40000000, ES_PASSWORD = 0x20;
+    if ((GetWindowLongW(h, -16) & (WS_CHILD | ES_PASSWORD)) != WS_CHILD) return false; // GWL_STYLE
+    const uint flags = 0x22, timeout = 100; // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+    const uint EM_GETPASSWORDCHAR = 0x00D2, WM_GETTEXTLENGTH = 0x000E, WM_GETTEXT = 0x000D;
+    UIntPtr result;
+    if (SendMessageTimeout(h, EM_GETPASSWORDCHAR, IntPtr.Zero, IntPtr.Zero, flags, timeout, out result) == IntPtr.Zero ||
+        result.ToUInt64() != 0) return false;
+    if (SendMessageTimeout(h, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero, flags, timeout, out result) == IntPtr.Zero ||
+        result.ToUInt64() != (ulong)expected.Length) return false;
+    // One extra character detects prefix truncation; an untouched buffer is not a confirmed clear.
+    var text = new StringBuilder(expected.Length + 2);
+    if (expected.Length == 0) text.Append('!');
+    return SendTextTimeout(h, WM_GETTEXT, new IntPtr(text.Capacity), text, flags, timeout, out result) != IntPtr.Zero &&
+      result.ToUInt64() == (ulong)expected.Length && String.Equals(text.ToString(), expected, StringComparison.Ordinal) &&
+      IsEditChild(hwnd, root, pid);
   }
 }`;
 function psBase64Utf8(value) {
@@ -219,6 +249,37 @@ function toLegacyActionMethod(method, action) {
     if (action === 'select' && normalized.includes('invoke'))
         return 'uiaSelect';
     return method;
+}
+function isTextAction(action) {
+    return action === 'setValue' || action === 'clear' || action === 'type';
+}
+function verifyUiaValue(options, actual, method) {
+    const expected = options.action === 'clear' ? '' : (options.value ?? options.text ?? '');
+    const passed = typeof actual === 'string' && (actual === expected ||
+        (!options.strictRef && expected !== '' && actual.includes(expected)));
+    return {
+        attempted: true, passed, method,
+        reason: passed ? undefined : 'value_mismatch_or_unobservable',
+        // Preserve the legacy non-background UIA setValue API and the empty clear receipt.
+        ...(passed && (options.action === 'clear' || (!options.strictRef && !options.requireBackground))
+            ? { actualValue: actual } : {}),
+    };
+}
+function verifyLocalText(options, element, raw) {
+    if (element.isPassword) {
+        return {
+            attempted: false, passed: true, unobserved: true, method: 'password_redacted_unobserved',
+            reason: 'Password control value is never re-read into verification output.',
+        };
+    }
+    if (raw.method === 'win32.WM_SETTEXT' && element.className?.toLowerCase() === 'edit') {
+        const passed = element.isPassword === false && raw.editTextMatched === true;
+        return { attempted: true, passed, method: 'win32_wm_gettext', ...(!passed ? { reason: 'edit_text_mismatch_or_unobservable' } : {}) };
+    }
+    if (raw.localObserved === true) {
+        return verifyUiaValue(options, raw.afterValue, 'uia_local_value_reread');
+    }
+    return undefined;
 }
 function actionMatrix() {
     // `changesForeground` records what actually happens to the user's focus. It is
@@ -536,6 +597,7 @@ Write-Output ('${JSON_MARKER}' + $json)
         }
         const before = options.verify === false ? undefined : element;
         const raw = await this.executeElementAction(element, options);
+        const dispatched = raw.ok === true;
         const method = toLegacyActionMethod(raw.method, options.action);
         const foregroundBefore = toForegroundObservation(raw.fgBeforeHwnd, raw.fgBeforePid, raw.fgBeforeTitle);
         const foregroundAfter = toForegroundObservation(raw.fgAfterHwnd, raw.fgAfterPid, raw.fgAfterTitle);
@@ -558,6 +620,12 @@ Write-Output ('${JSON_MARKER}' + $json)
                 raw.reason = '后台操作期间目标获得前台焦点。动作可能已执行，已停止，禁止重试或切到前台。';
             }
         }
+        // Only the observation made in the dispatch script can prove a write after
+        // the foreground guard trips. Never resolve the element or dispatch again.
+        const localText = dispatched && options.verify !== false && isTextAction(options.action)
+            ? verifyLocalText(raw.ok ? options : { ...options, strictRef: true }, element, raw)
+            : undefined;
+        delete raw.afterValue;
         if (!raw.ok) {
             const code = mapRawFailureCode(raw);
             return {
@@ -568,6 +636,8 @@ Write-Output ('${JSON_MARKER}' + $json)
                 foregroundChanged,
                 foregroundBefore,
                 foregroundAfter,
+                ...(localText?.attempted && localText.passed
+                    ? { verification: { attempted: true, passed: true, method: localText.method } } : {}),
                 message: raw.reason || raw.unsupportedReason || 'Windows provider action failed.',
                 element,
                 target: element,
@@ -578,7 +648,7 @@ Write-Output ('${JSON_MARKER}' + $json)
         }
         const verification = options.verify === false
             ? { attempted: false, passed: true, method: 'disabled' }
-            : await this.verifyAction(options, element, before, raw);
+            : localText ?? await this.verifyAction(options, element, before, raw);
         if (!verification.passed && this.mustStrictlyVerify(options.action)) {
             return {
                 ok: false,
@@ -637,39 +707,13 @@ Write-Output ('${JSON_MARKER}' + $json)
         return element.supportedActions.includes(action);
     }
     mustStrictlyVerify(action) {
-        return action === 'setValue' || action === 'clear' || action === 'type' || action === 'select' || action === 'focus' || action === 'toggle' || action === 'expandCollapse';
+        return isTextAction(action) || action === 'select' || action === 'focus' || action === 'toggle' || action === 'expandCollapse';
     }
     async verifyAction(options, element, before, raw) {
         if (options.action === 'invoke' || options.action === 'click' || options.action === 'clickFallback') {
             return { attempted: true, passed: true, method: 'dispatch_only', reason: 'Invoke/click may intentionally change or close UI; caller should read state again for scenario-specific assertion.', before };
         }
-        if (element.isPassword && (options.action === 'setValue' || options.action === 'clear' || options.action === 'type')) {
-            return {
-                attempted: false,
-                passed: true,
-                unobserved: true,
-                method: 'password_redacted_unobserved',
-                reason: 'Password control value is never re-read into verification output.',
-                before,
-            };
-        }
         if (raw?.localObserved) {
-            if (options.action === 'setValue' || options.action === 'clear' || options.action === 'type') {
-                const expected = options.action === 'clear' ? '' : (options.value ?? options.text ?? '');
-                const actual = raw.afterValue ?? '';
-                const passed = options.strictRef
-                    ? actual === expected
-                    : (actual === expected || (expected !== '' && actual.includes(expected)));
-                return {
-                    attempted: true,
-                    passed,
-                    method: 'uia_local_value_reread',
-                    reason: passed ? undefined : `value_mismatch(expected_len=${expected.length},actual_len=${actual.length})`,
-                    expectedValue: expected,
-                    actualValue: actual,
-                    before,
-                };
-            }
             if (options.action === 'select') {
                 const selected = raw.afterSelected === 'True' || raw.afterFocus === 'True';
                 return {
@@ -730,13 +774,10 @@ Write-Output ('${JSON_MARKER}' + $json)
             if (!after) {
                 return { attempted: true, passed: false, method: 'uia_tree_reread', reason: 'element_not_found_after_action', before };
             }
-            if (options.action === 'setValue' || options.action === 'clear' || options.action === 'type') {
-                const expected = options.action === 'clear' ? '' : (options.value ?? options.text ?? '');
-                const actual = after.value ?? after.text ?? after.name ?? '';
-                const passed = options.strictRef
-                    ? actual === expected
-                    : (actual === expected || (expected !== '' && actual.includes(expected)));
-                return { attempted: true, passed, method: 'uia_value_reread', reason: passed ? undefined : 'value_not_observable', expectedValue: expected, actualValue: actual, before, after };
+            if (isTextAction(options.action)) {
+                // The mapper trims strings and can derive text from the label. Only
+                // the actual Value property can witness a clear (including literal "").
+                return verifyUiaValue(options, after.isPassword ? undefined : after.raw?.Value ?? after.value, 'uia_value_reread');
             }
             if (options.action === 'select') {
                 return { attempted: true, passed: after.isSelected === true || after.hasKeyboardFocus === true, method: 'uia_selection_reread', reason: after.isSelected || after.hasKeyboardFocus ? undefined : 'selection_state_not_confirmed', selected: after.isSelected === true || after.hasKeyboardFocus === true, before, after };
@@ -864,7 +905,7 @@ $verifyEnabled = ${psBool(verifyEnabled)}
 $result = @{
   ok = $false; method = ''; reason = ''; failureCode = ''; action = $actionKind
   requiresForeground = $false; visionFallbackNeeded = $false; unsupportedReason = ''
-  localObserved = $false; afterValue = ''; afterSelected = ''; beforeToggle = ''; afterToggle = ''; beforeExpand = ''; afterExpand = ''; afterFocus = ''
+  localObserved = $false; afterSelected = ''; beforeToggle = ''; afterToggle = ''; beforeExpand = ''; afterExpand = ''; afterFocus = ''
   fgBeforeHwnd = 0; fgBeforePid = 0; fgBeforeTitle = ''
   fgAfterHwnd = 0; fgAfterPid = 0; fgAfterTitle = ''
 }
@@ -1080,6 +1121,14 @@ function Resolve-Target {
   return $best
 }
 
+function Test-EditTarget($el, [int64]$hwnd) {
+  $current = $el.Current
+  return ($hwnd -gt 0 -and $hwnd -eq $meta.NativeWindowHandle -and $current.NativeWindowHandle -eq $hwnd -and
+    $current.ProcessId -eq $meta.ProcessId -and $current.ClassName -eq 'Edit' -and
+    $current.ControlType.ProgrammaticName -in @('ControlType.Edit', 'ControlType.Document') -and
+    $current.IsPassword -eq $meta.IsPassword)
+}
+
 function Read-PreActionState {
   param([Windows.Automation.AutomationElement]$el)
   try {
@@ -1097,9 +1146,13 @@ function Read-LocalPostState {
   param([Windows.Automation.AutomationElement]$el)
   try {
     $result.localObserved = $true
-    if (-not $meta.IsPassword) {
-      $vp = Try-Pattern $el ([Windows.Automation.ValuePattern]::Pattern)
-      if ($vp) { $result.afterValue = [string]([Windows.Automation.ValuePattern]$vp).Current.Value }
+    if ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type') {
+      $result.afterValue = $null
+      if (-not $meta.IsPassword -and $el.Current.IsPassword -eq $false) {
+        $vp = Try-Pattern $el ([Windows.Automation.ValuePattern]::Pattern)
+        if ($vp) { $result.afterValue = ([Windows.Automation.ValuePattern]$vp).Current.Value }
+      }
+      return
     }
     $spObj = Try-Pattern $el ([Windows.Automation.SelectionItemPattern]::Pattern)
     if ($spObj) { $result.afterSelected = [string]([Windows.Automation.SelectionItemPattern]$spObj).Current.IsSelected }
@@ -1127,7 +1180,7 @@ function Wait-LocalPostState {
       if ($meta.IsPassword -and ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type')) {
         return
       } elseif ($actionKind -eq 'setValue' -or $actionKind -eq 'clear' -or $actionKind -eq 'type') {
-        $ready = ($result.afterValue -ceq $targetText) -or ((-not $strictRef) -and $targetText.Length -gt 0 -and $result.afterValue.Contains($targetText))
+        $ready = $null -ne $result.afterValue -and (($result.afterValue -ceq $targetText) -or ((-not $strictRef) -and $targetText.Length -gt 0 -and $result.afterValue.Contains($targetText)))
       } elseif ($actionKind -eq 'toggle') {
         $observable = -not [string]::IsNullOrEmpty($result.afterToggle)
         $ready = $observable -and ([string]::IsNullOrEmpty($result.beforeToggle) -or ($result.afterToggle -cne $result.beforeToggle))
@@ -1177,9 +1230,11 @@ try {
       }
     }
     if (-not $result.ok -and $result.failureCode -ne 'unsupported' -and $result.failureCode -ne 'permission_denied') {
-      $elHwnd = 0
-      try { $elHwnd = [int64]$best.Current.NativeWindowHandle } catch { $elHwnd = [int64]$meta.NativeWindowHandle }
-      if ($elHwnd -gt 0 -and [Win32Semantic2]::OwnsHwnd($elHwnd, [uint32]$meta.ProcessId)) {
+      $elHwnd = [int64]$best.Current.NativeWindowHandle
+      if ($meta.ClassName -eq 'Edit' -and (-not (Test-EditTarget $best $elHwnd) -or
+          -not [Win32Semantic2]::IsEditChild($elHwnd, $meta.RootWindowHandle, $meta.ProcessId))) {
+        $result.failureCode = 'stale_ref'; $result.reason = 'stale_ref:edit_target_mismatch'
+      } elseif ($elHwnd -gt 0 -and [Win32Semantic2]::OwnsHwnd($elHwnd, [uint32]$meta.ProcessId)) {
         try {
           $outPtr = [UIntPtr]::Zero
           $sent = [Win32Semantic2]::SendMessageTimeout([IntPtr]::new($elHwnd), 0x000C, [IntPtr]::Zero, $targetText, 0x0002, 1000, [ref]$outPtr)
@@ -1272,7 +1327,18 @@ try {
       # settle so foregroundChanged is observed reliably.
       Start-Sleep -Milliseconds 30
     } elseif ($verifyEnabled) {
-      Wait-LocalPostState $best
+      if ($result.method -eq 'win32.WM_SETTEXT' -and $meta.ClassName -eq 'Edit') {
+        # Classic Notepad exposes a Document without ValuePattern. Read only
+        # the exact HWND just written, never another UIA candidate or its label.
+        $result.editTextMatched = $false
+        try {
+          if (${psBool(element.isPassword === false)} -and $outPtr.ToUInt64() -ne 0 -and (Test-EditTarget $best $elHwnd)) {
+            $result.editTextMatched = [Win32Semantic2]::EditTextMatches($elHwnd, $meta.RootWindowHandle, $meta.ProcessId, $targetText)
+          }
+        } catch {}
+      } else {
+        Wait-LocalPostState $best
+      }
     }
   }
   $fgAfter = Read-ForegroundInfo

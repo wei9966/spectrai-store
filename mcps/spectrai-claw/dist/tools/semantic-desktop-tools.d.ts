@@ -4,11 +4,14 @@ import type { CallToolResult } from '../types/index.js';
 export declare function setDarwinClientProviderForTests(provider?: () => Promise<Pick<DaemonClient, 'call'>>): void;
 declare const SEMANTIC_ACTIONS: readonly ["click", "invoke", "setValue", "clear", "toggle", "select", "expandCollapse", "focus"];
 export type SemanticAction = (typeof SEMANTIC_ACTIONS)[number];
-type SemanticRefRecord = {
+type WinInvokeRisk = 'UWP' | 'WinForms';
+interface WinSemanticRef {
     platform: 'win32';
     ref: string;
     node: WinElementNode;
-} | {
+    invokeRisk?: WinInvokeRisk;
+}
+type SemanticRefRecord = WinSemanticRef | {
     platform: 'darwin';
     ref: string;
     daemonSnapshotId: string;
@@ -41,9 +44,10 @@ export interface CompactSemanticElement {
     expandCollapseState?: string;
     actions: SemanticAction[];
 }
-export declare function buildWindowsSnapshotView(roots: WinElementNode[], snapshotId: string, interactiveOnly: boolean): {
+export declare function buildWindowsSnapshotView(roots: WinElementNode[], snapshotId: string, interactiveOnly: boolean, rootRef?: WinSemanticRef): {
     elements: CompactSemanticElement[];
     refs: Map<string, SemanticRefRecord>;
+    warnings: string[];
 };
 export declare function handleDarwinSnapshot(args: Record<string, unknown>): Promise<CallToolResult>;
 export declare function registerSemanticDesktopTools(): void;

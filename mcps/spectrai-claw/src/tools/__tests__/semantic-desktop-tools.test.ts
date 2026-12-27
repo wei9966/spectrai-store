@@ -164,6 +164,159 @@ describe('semantic-desktop-tools unit tests', () => {
     })
   })
 
+  it('warns per risky Windows root, including rootRef subtrees, without probing or dispatching', { skip: process.platform !== 'win32' }, async t => {
+    const button = { Name: 'One', ControlType: 'Button', Patterns: ['Invoke'], Children: [] }
+    const roots = ['ApplicationFrameWindow', 'Windows.UI.Core.CoreWindow', 'windowsforms10.Window.8.app', 'Other', undefined]
+    const nodes = mapUiaTree(roots.map((ClassName, i) => ({
+      ClassName, NativeWindowHandle: 101 + i, ProcessId: 42, ControlType: 'Window',
+      Children: [{ ...button, ClassName: i === 3 ? 'WindowsForms10.BUTTON' : 'Button' },
+        { ControlType: 'Edit', Patterns: ['Value'], Children: [] }],
+    })))
+    const list = t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    const read = t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes, warnings: ['node_limit_reached'] }))
+    const act = t.mock.method(windowsComputerUseProvider, 'executeAction', async () => ({
+      ok: false, failure: { code: 'background_unsafe_target', reason: 'hosted' },
+    }))
+    await runWithToolCallContext({ sessionId: 'unit-root-risk' }, async () => {
+      const result = await callTool('desktop_snapshot', { processId: 42 })
+      assert.equal(result.isError, undefined)
+      const snap = JSON.parse(result.content[0].text!)
+      assert.equal(snap.ok, true)
+      assert.equal(snap.truncated, true)
+      assert.equal(snap.warnings[0], 'node_limit_reached')
+      assert.equal(snap.warnings.length, 4)
+      for (const [i, kind] of ['UWP', 'UWP', 'WinForms'].entries()) {
+        const warning = snap.warnings[i + 1]
+        assert.match(warning, /BACKGROUND_UNSAFE_TARGET.*click\/invoke.*foreground/)
+        assert.ok(warning.includes(kind) && warning.includes(snap.elements[i * 3].ref))
+        assert.ok(!snap.elements[i * 3 + 1].actions.includes('click'))
+        assert.ok(!snap.elements[i * 3 + 1].actions.includes('invoke'))
+        assert.ok(snap.elements[i * 3 + 2].actions.includes('setValue'))
+      }
+      for (const i of [3, 4]) assert.ok(snap.elements[i * 3 + 1].actions.includes('invoke'))
+      assert.doesNotMatch(result.content[0].text!, /"backgroundSafe":true/)
+      const ref = snap.elements[1].ref
+      read.mock.mockImplementation(async () => ({ nodes: [nodes[0].children[0]], warnings: [] }))
+      const sub = JSON.parse((await callTool('desktop_snapshot', { rootRef: ref })).content[0].text!)
+      assert.match(sub.warnings[0], /UWP/)
+      assert.ok(!sub.elements[0].actions.includes('click'))
+      assert.equal(list.mock.callCount(), 1)
+      assert.equal(read.mock.callCount(), 2)
+      assert.equal(act.mock.callCount(), 0)
+      const blocked = await callTool('desktop_act', { ref, action: 'click' })
+      assert.equal(JSON.parse(blocked.content[0].text!).code, 'BACKGROUND_UNSAFE_TARGET')
+      assert.equal(act.mock.callCount(), 1)
+      const [options] = act.mock.calls[0].arguments
+      assert.equal(options?.requireBackground, true)
+      assert.equal(options?.allowFallback, false)
+    })
+  })
+
+  it('gives non-activating guidance instead of automatic restore or retry for unavailable windows', { skip: process.platform !== 'win32' }, async t => {
+    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    t.mock.method(windowsComputerUseProvider, 'listApps', async () => [])
+    let warnings: string[] = []
+    const read = t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes: [], warnings }))
+    await runWithToolCallContext({ sessionId: 'unit-unavailable' }, async () => {
+      for (const [warning, code] of [['window_minimized', 'WINDOW_MINIMIZED'], ['window_gone', 'WINDOW_GONE'],
+        ['target_not_found', 'TARGET_NOT_FOUND'], ['', 'TARGET_NOT_FOUND']]) {
+        warnings = [warning]
+        const result = await callTool('desktop_snapshot', warning ? { windowId: 101 } : { appName: 'App' })
+        const body = JSON.parse(result.content[0].text!)
+        assert.equal(result.isError, true)
+        assert.equal(body.code, code)
+        assert.equal(body.retryable, false)
+        assert.match(body.next, /Do not .*restore.*focus.*retry.*user/)
+      }
+      assert.equal(read.mock.callCount(), 3)
+      const nodes = mapUiaTree([{ ControlType: 'Window', IsOffscreen: true, Children: [] }])
+      const view = buildWindowsSnapshotView(nodes, 's1', true)
+      assert.equal(view.elements[0].isOffscreen, true)
+      assert.match(view.warnings[0], /@s1:e1 offscreen.*Do not .*restore.*focus.*retry/)
+    })
+  })
+
+  it('reports verified text separately from a foreground failure, without echoing values or continuing', { skip: process.platform !== 'win32' }, async t => {
+    const nodes = mapUiaTree([false, true].map(IsPassword => ({
+      ControlType: 'Edit', Patterns: ['Value', 'Invoke'], IsPassword, Children: [],
+    })), '101')
+    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes }))
+    const verified = { attempted: true, passed: true, method: 'uia_local_value_reread', actualValue: 'private-input', expectedValue: 'private-input' }
+    let verification: typeof verified | undefined = verified
+    let code = 'foreground_unverified'
+    const act = t.mock.method(windowsComputerUseProvider, 'executeAction', async () => ({
+      ok: false, failure: { code, reason: 'focus failure' }, verification, foregroundChanged: code === 'foreground_changed',
+    }))
+    await runWithToolCallContext({ sessionId: 'unit-write-focus' }, async () => {
+      const snap = JSON.parse((await callTool('desktop_snapshot', { windowId: 101 })).content[0].text!)
+      const [edit, password] = snap.elements
+      const write = { ref: edit.ref, action: 'setValue', value: 'private-input' }
+      for (const step of [write, { ref: edit.ref, action: 'clear' }]) {
+        const count = act.mock.callCount()
+        const result = await callTool('desktop_batch', { steps: [step, write], stopOnError: false, verify: true })
+        assert.equal(act.mock.callCount(), count + 1)
+        assert.equal(result.isError, true)
+        assert.doesNotMatch(result.content[0].text!, /private-|actualValue|expectedValue/)
+        const body = JSON.parse(result.content[0].text!)
+        assert.equal(body.completedCount, 0)
+        assert.equal(body.failedIndex, 0)
+        assert.equal(body.results.length, 1)
+        for (const receipt of [body, body.results[0]]) {
+          assert.equal(receipt.ok, false)
+          assert.equal(receipt.code, code.toUpperCase())
+          assert.equal(receipt.reason, 'focus failure')
+          assert.equal(receipt.foregroundChanged, code === 'foreground_changed')
+          assert.equal(receipt.writeVerified, true)
+          assert.equal(receipt.effect, 'possible')
+          assert.equal(receipt.retryable, false)
+        }
+        code = 'foreground_changed'
+      }
+      for (const args of [{ ...write, verify: false }, { ...write, ref: password.ref }, { ref: edit.ref, action: 'invoke' }]) {
+        const result = await callTool('desktop_act', args)
+        assert.equal(result.isError, true)
+        assert.doesNotMatch(result.content[0].text!, /writeVerified|private-/)
+      }
+      for (verification of [undefined, { ...verified, attempted: false }, { ...verified, passed: false }]) {
+        const result = await callTool('desktop_act', write)
+        assert.equal(JSON.parse(result.content[0].text!).code, 'FOREGROUND_CHANGED')
+        assert.doesNotMatch(result.content[0].text!, /writeVerified|private-/)
+      }
+      code = 'window_minimized'
+      verification = verified
+      const stopped = JSON.parse((await callTool('desktop_batch', { steps: [write, write], stopOnError: false })).content[0].text!)
+      assert.equal(stopped.results.length, 1)
+      assert.equal(stopped.retryable, false)
+      assert.equal(stopped.writeVerified, undefined)
+      assert.match(stopped.next, /Do not .*restore.*focus.*retry/)
+    })
+  })
+
+  it('accepts the local write proof from the provider on a focus failure without a second shell call', { skip: process.platform !== 'win32' }, async t => {
+    const nodes = mapUiaTree([{
+      ControlType: 'Edit', ProcessId: 42, NativeWindowHandle: 101, IsPassword: false, Patterns: ['Value'], Children: [],
+    }], '101')
+    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes }))
+    const exec = t.mock.method(shell, 'exec', async () => ({
+      exitCode: 0, stderr: '', stdout: '__SPECTRAI_WINDOWS_PROVIDER_JSON__' + JSON.stringify({
+        ok: true, method: 'uiaValuePattern.SetValue', localObserved: true, afterValue: 'private-input',
+        fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 101, fgAfterPid: 42,
+      }),
+    }))
+    await runWithToolCallContext({ sessionId: 'unit-write-provider' }, async () => {
+      const snap = JSON.parse((await callTool('desktop_snapshot', { windowId: 101 })).content[0].text!)
+      const result = await callTool('desktop_act', { ref: snap.elements[0].ref, action: 'setValue', value: 'private-input' })
+      assert.equal(exec.mock.callCount(), 1)
+      assert.equal(result.isError, true)
+      assert.doesNotMatch(result.content[0].text!, /private-input/)
+      const receipt = JSON.parse(result.content[0].text!)
+      assert.equal(receipt.code, 'FOREGROUND_CHANGED')
+      assert.equal(receipt.writeVerified, true)
+    })
+  })
+
   it('stops on background activation or unsafe hosting, even for verify=false and stopOnError=false', { skip: process.platform !== 'win32' }, async t => {
     const nodes = mapUiaTree([{
       Name: 'One', AutomationId: 'num1Button', ControlType: 'ControlType.Button',
@@ -216,8 +369,10 @@ describe('semantic-desktop-tools unit tests', () => {
     })
   })
 
-  it('requires explicit target instead of scanning whole desktop when snapshot args are omitted on win32', async () => {
+  it('requires explicit target instead of scanning whole desktop when snapshot args are omitted on win32', async t => {
     if (process.platform !== 'win32') return
+    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    t.mock.method(windowsComputerUseProvider, 'listApps', async () => [])
     await runWithToolCallContext({ sessionId: 'unit-s2' }, async () => {
       const res = await callTool('desktop_snapshot', {})
       assert.equal(res.isError, true)
