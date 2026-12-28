@@ -4,12 +4,10 @@ import type { CallToolResult } from '../types/index.js';
 export declare function setDarwinClientProviderForTests(provider?: () => Promise<Pick<DaemonClient, 'call'>>): void;
 declare const SEMANTIC_ACTIONS: readonly ["click", "invoke", "setValue", "clear", "toggle", "select", "expandCollapse", "focus"];
 export type SemanticAction = (typeof SEMANTIC_ACTIONS)[number];
-type WinInvokeRisk = 'UWP' | 'WinForms';
 interface WinSemanticRef {
     platform: 'win32';
     ref: string;
     node: WinElementNode;
-    invokeRisk?: WinInvokeRisk;
 }
 type SemanticRefRecord = WinSemanticRef | {
     platform: 'darwin';

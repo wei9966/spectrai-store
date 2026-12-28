@@ -69,6 +69,8 @@ export interface ElementNode {
   processId?: number
   nativeWindowHandle?: number
   rootWindowHandle?: number
+  /** HWND owner; hosted UIA children (e.g. UWP) can belong to a different process. */
+  rootProcessId?: number
   runtimeId?: string
   windowId?: string
   bounds?: Bounds

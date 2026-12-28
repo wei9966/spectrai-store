@@ -45,13 +45,10 @@ const SEMANTIC_ACTIONS = [
 
 export type SemanticAction = (typeof SEMANTIC_ACTIONS)[number]
 
-type WinInvokeRisk = 'UWP' | 'WinForms'
-
 interface WinSemanticRef {
   platform: 'win32'
   ref: string
   node: WinElementNode
-  invokeRisk?: WinInvokeRisk
 }
 
 type SemanticRefRecord =
@@ -287,12 +284,6 @@ const WINDOW_UNAVAILABLE = {
   next: 'Stop. Do not automatically restore, focus, switch to foreground input, or retry. Ask the user to confirm the intended window is open, visible and not minimized. It can stay in the background.',
 }
 
-// UIA can hint at risk, never certify safety. The provider still checks the live HWND at dispatch.
-function winInvokeRisk(className?: string): WinInvokeRisk | undefined {
-  if (className === 'ApplicationFrameWindow' || className === 'Windows.UI.Core.CoreWindow') return 'UWP'
-  if (/^WindowsForms/i.test(className ?? '')) return 'WinForms'
-}
-
 export function buildWindowsSnapshotView(
   roots: WinElementNode[],
   snapshotId: string,
@@ -303,20 +294,15 @@ export function buildWindowsSnapshotView(
   const refs = new Map<string, SemanticRefRecord>()
   const warnings: string[] = []
   let counter = 0
-  // A subtree's first node is a control, not the window whose class determines the risk.
   const subtree = rootRef && rootRef.node.path.length > 1
 
-  const visit = (node: WinElementNode, depth: number, invokeRisk?: WinInvokeRisk): void => {
+  const visit = (node: WinElementNode, depth: number): void => {
     if (shouldKeepWinNode(node, depth, interactiveOnly)) {
       counter++
       const ref = `@${snapshotId}:e${counter}`
-      const actions = semanticActionsForWinNode(node)
-      refs.set(ref, { platform: 'win32', ref, node, invokeRisk })
+      refs.set(ref, { platform: 'win32', ref, node })
       if (depth === 0 && !subtree && node.isOffscreen) {
         warnings.push(`UIA reports window ${ref} offscreen. ${WINDOW_UNAVAILABLE.next}`)
-      }
-      if (depth === 0 && invokeRisk) {
-        warnings.push(`BACKGROUND_UNSAFE_TARGET: ${invokeRisk} (${ref} and descendants) may take focus. Do not use background click/invoke, retry, focus the window, or switch to foreground input.`)
       }
       const compact: CompactSemanticElement = {
         ref,
@@ -335,18 +321,16 @@ export function buildWindowsSnapshotView(
         ...(node.isSelected !== undefined ? { isSelected: node.isSelected } : {}),
         ...(node.toggleState ? { toggleState: node.toggleState } : {}),
         ...(node.expandCollapseState ? { expandCollapseState: node.expandCollapseState } : {}),
-        actions: invokeRisk ? actions.filter(a => a !== 'click' && a !== 'invoke') : actions,
+        actions: semanticActionsForWinNode(node),
       }
       elements.push(compact)
     }
     for (const child of node.children) {
-      visit(child, depth + 1, invokeRisk)
+      visit(child, depth + 1)
     }
   }
 
-  for (const root of roots) {
-    visit(root, 0, subtree ? rootRef.invokeRisk : winInvokeRisk(root.className))
-  }
+  for (const root of roots) visit(root, 0)
   return { elements, refs, warnings }
 }
 
@@ -392,7 +376,7 @@ async function resolveWindowsTarget(args: Record<string, unknown>): Promise<{
     return {
       ok: true,
       windowId: n.rootWindowHandle ?? resolved.entry.target.windowId,
-      processId: n.processId ?? resolved.entry.target.processId,
+      processId: n.rootProcessId ?? resolved.entry.target.processId ?? n.processId,
       rootRef: resolved.record,
       title: resolved.entry.target.title,
       appName: resolved.entry.target.appName,
@@ -462,7 +446,7 @@ async function resolveWindowsTarget(args: Record<string, unknown>): Promise<{
         ok: false,
         code: 'TARGET_NOT_FOUND',
         reason: `No visible window matched appName="${appName}".`,
-        ...WINDOW_UNAVAILABLE,
+        next: 'Titles may be localized. Identify the requested window in candidates or window_list, then call desktop_snapshot with its windowId.',
         candidates: windows.slice(0, 20).map(w => ({
           windowId: w.handle,
           processId: w.processId,
@@ -887,6 +871,12 @@ async function executeSemanticAction(input: {
       }
     }
 
+    const before = res.foregroundBefore
+    const after = res.foregroundAfter
+    const targetActivated = action !== 'focus' && res.foregroundChanged && before && after
+      ? after.handle === (record.node.rootWindowHandle || record.node.nativeWindowHandle)
+        || (after.processId === record.node.processId && before.processId !== record.node.processId)
+      : undefined
     const status = !verify || v?.attempted === false
       ? (v?.unobserved ? 'unobserved_password' : 'skipped')
       : (action === 'click' || action === 'invoke')
@@ -904,7 +894,7 @@ async function executeSemanticAction(input: {
         method: res.method,
         requiresForeground: Boolean(res.requiresForeground),
         ...(res.foregroundChanged !== undefined ? { foregroundChanged: res.foregroundChanged } : {}),
-        ...(action !== 'focus' && res.foregroundChanged ? { targetActivated: false } : {}),
+        ...(targetActivated !== undefined ? { targetActivated } : {}),
         verification: {
           status,
           method: v?.method,

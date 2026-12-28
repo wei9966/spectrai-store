@@ -50,26 +50,12 @@ public class Win32Semantic2 {
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder name, int length);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int n);
-  public static string CheckWindow(long hwndVal, uint expectedPid, bool background) {
+  public static string CheckWindow(long hwndVal, uint expectedPid) {
     if (hwndVal <= 0) return "window_gone";
     IntPtr h = new IntPtr(hwndVal);
     if (!IsWindow(h)) return "window_gone";
     uint pid = 0;
     GetWindowThreadProcessId(h, out pid);
-    if (background) {
-      // UWP may expose either the host HWND or its cross-process CoreWindow.
-      // Invoking the latter can activate the app despite UIA not using HID.
-      IntPtr root = GetAncestor(h, 2); // GA_ROOT
-      if (root == IntPtr.Zero) return "window_gone";
-      uint rootPid;
-      if (GetWindowThreadProcessId(root, out rootPid) == 0) return "window_gone";
-      var cls = new StringBuilder(128);
-      if (GetClassName(root, cls, cls.Capacity) == 0) return "window_gone";
-      // WinForms InvokePattern may also activate an otherwise non-activating form.
-      string windowClass = cls.ToString();
-      if (rootPid != pid || windowClass == "ApplicationFrameWindow" || windowClass == "Windows.UI.Core.CoreWindow" ||
-          windowClass.StartsWith("WindowsForms", StringComparison.OrdinalIgnoreCase)) return "activation_risk";
-    }
     if (expectedPid > 0 && pid != expectedPid) return "pid_mismatch";
     if (IsIconic(h)) return "window_minimized";
     return "ok";
@@ -666,32 +652,15 @@ Write-Output ('${JSON_MARKER}' + $json)
 
     const before = options.verify === false ? undefined : element
     const raw = await this.executeElementAction(element, options)
-    const dispatched = raw.ok === true
     const method = toLegacyActionMethod(raw.method, options.action)
     const foregroundBefore = toForegroundObservation(raw.fgBeforeHwnd, raw.fgBeforePid, raw.fgBeforeTitle)
     const foregroundAfter = toForegroundObservation(raw.fgAfterHwnd, raw.fgAfterPid, raw.fgAfterTitle)
     const foregroundChanged = (foregroundBefore && foregroundAfter)
       ? foregroundBefore.handle !== foregroundAfter.handle
       : undefined
-    // A focus change alone is not evidence of takeover: the user can switch apps
-    // while we resolve a stale ref, and an already active app can open a dialog.
-    if (raw.ok && options.requireBackground) {
-      const target = element.rootWindowHandle || element.nativeWindowHandle
-      if (!foregroundBefore?.processId || !foregroundAfter?.processId || !element.processId) {
-        raw.ok = false
-        raw.failureCode = 'foreground_unverified'
-        raw.reason = '无法核实操作前后焦点。动作可能已执行，已停止，禁止重试或切到前台。'
-      } else if (foregroundChanged && (foregroundAfter.handle === target ||
-        (foregroundAfter.processId === element.processId && foregroundBefore.processId !== element.processId))) {
-        raw.ok = false
-        raw.failureCode = 'foreground_changed'
-        raw.reason = '后台操作期间目标获得前台焦点。动作可能已执行，已停止，禁止重试或切到前台。'
-      }
-    }
-    // Only the observation made in the dispatch script can prove a write after
-    // the foreground guard trips. Never resolve the element or dispatch again.
-    const localText = dispatched && options.verify !== false && isTextAction(options.action)
-      ? verifyLocalText(raw.ok ? options : { ...options, strictRef: true }, element, raw)
+    // UIA can activate the app itself. Report that observation without changing the dispatch result.
+    const localText = raw.ok && options.verify !== false && isTextAction(options.action)
+      ? verifyLocalText(options, element, raw)
       : undefined
     delete raw.afterValue
     // A cached snapshot can contain the very same text, including in its raw UIA properties.
@@ -707,8 +676,6 @@ Write-Output ('${JSON_MARKER}' + $json)
         foregroundChanged,
         foregroundBefore,
         foregroundAfter,
-        ...(localText?.attempted && localText.passed
-          ? { verification: { attempted: true, passed: true, method: localText.method } } : {}),
         message: raw.reason || raw.unsupportedReason || 'Windows provider action failed.',
         ...targetInfo,
         capabilityReport: this.getCapabilityReport(element),
@@ -960,6 +927,7 @@ $meta = @{
   ProcessId = ${Math.trunc(sn(element.processId, 0))}
   NativeWindowHandle = ${Math.trunc(sn(element.nativeWindowHandle, 0))}
   RootWindowHandle = ${rootWindowHandle}
+  RootProcessId = ${Math.trunc(sn(element.rootProcessId ?? element.processId, 0))}
   RuntimeId = '${psString(element.runtimeId ?? '')}'
   IsPassword = ${psBool(element.isPassword === true)}
   CenterX = ${centerX}
@@ -1058,11 +1026,8 @@ function Find-StrictWindowElement([int64]$hwndVal, [int]$expectedPid) {
 }
 
 function Resolve-StrictTarget {
-  $winStatus = [Win32Semantic2]::CheckWindow([int64]$meta.RootWindowHandle, [uint32]$meta.ProcessId, ($actionKind -eq 'invoke' -or $actionKind -eq 'click'))
-  if ($winStatus -eq 'activation_risk') {
-    $result.failureCode = 'background_unsafe_target'; $result.reason = '此窗口的按钮可能抢占焦点，已在派发前拦截。不要重试或切换前台输入。'
-    return $null
-  }
+  # A UWP frame can host controls in another process. Verify the HWND owner here and the control PID below.
+  $winStatus = [Win32Semantic2]::CheckWindow([int64]$meta.RootWindowHandle, [uint32]$meta.RootProcessId)
   if ($winStatus -ne 'ok') {
     if ($winStatus -eq 'pid_mismatch') { $result.failureCode = 'stale_ref'; $result.reason = 'stale_ref:window_pid_mismatch' }
     elseif ($winStatus -eq 'window_minimized') { $result.failureCode = 'window_minimized'; $result.reason = 'window_minimized' }
@@ -1070,7 +1035,7 @@ function Resolve-StrictTarget {
     return $null
   }
   try {
-    $cur = Find-StrictWindowElement ([int64]$meta.RootWindowHandle) ([int]$meta.ProcessId)
+    $cur = Find-StrictWindowElement ([int64]$meta.RootWindowHandle) ([int]$meta.RootProcessId)
     if ($null -eq $cur) { $result.failureCode = 'window_gone'; $result.reason = 'window_gone'; return $null }
     $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
     for ($lvl = 1; $lvl -lt $meta.Path.Count; $lvl++) {
@@ -1688,7 +1653,10 @@ if ($rootPath.Count -gt 0 -and $roots.Count -gt 0) {
     $rootHandle = 0
     try { $rootHandle = [int64]$roots[0].Current.NativeWindowHandle } catch {}
     $node = Get-UIANode $subRoot 0 $maxDepth $rootHandle $subIdx
-    if ($null -ne $node) { $trees += $node }
+    if ($null -ne $node) {
+      $node.RootProcessId = $roots[0].Current.ProcessId
+      $trees += $node
+    }
   } else {
     Write-Output ('${WARN_MARKER}root_ref_stale')
   }

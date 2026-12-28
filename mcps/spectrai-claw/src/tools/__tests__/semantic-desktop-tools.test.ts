@@ -164,7 +164,7 @@ describe('semantic-desktop-tools unit tests', () => {
     })
   })
 
-  it('warns per risky Windows root, including rootRef subtrees, without probing or dispatching', { skip: process.platform !== 'win32' }, async t => {
+  it('keeps UIA actions on UWP, WinForms and subtrees without probing or activating windows', { skip: process.platform !== 'win32' }, async t => {
     const button = { Name: 'One', ControlType: 'Button', Patterns: ['Invoke'], Children: [] }
     const roots = ['ApplicationFrameWindow', 'Windows.UI.Core.CoreWindow', 'windowsforms10.Window.8.app', 'Other', undefined]
     const nodes = mapUiaTree(roots.map((ClassName, i) => ({
@@ -175,7 +175,7 @@ describe('semantic-desktop-tools unit tests', () => {
     const list = t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
     const read = t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes, warnings: ['node_limit_reached'] }))
     const act = t.mock.method(windowsComputerUseProvider, 'executeAction', async () => ({
-      ok: false, failure: { code: 'background_unsafe_target', reason: 'hosted' },
+      ok: true, method: 'uiaInvoke', foregroundChanged: true, verification: { attempted: true, passed: true },
     }))
     await runWithToolCallContext({ sessionId: 'unit-root-risk' }, async () => {
       const result = await callTool('desktop_snapshot', { processId: 42 })
@@ -184,27 +184,23 @@ describe('semantic-desktop-tools unit tests', () => {
       assert.equal(snap.ok, true)
       assert.equal(snap.truncated, true)
       assert.equal(snap.warnings[0], 'node_limit_reached')
-      assert.equal(snap.warnings.length, 4)
-      for (const [i, kind] of ['UWP', 'UWP', 'WinForms'].entries()) {
-        const warning = snap.warnings[i + 1]
-        assert.match(warning, /BACKGROUND_UNSAFE_TARGET.*click\/invoke.*foreground/)
-        assert.ok(warning.includes(kind) && warning.includes(snap.elements[i * 3].ref))
-        assert.ok(!snap.elements[i * 3 + 1].actions.includes('click'))
-        assert.ok(!snap.elements[i * 3 + 1].actions.includes('invoke'))
+      assert.deepEqual(snap.warnings, ['node_limit_reached'])
+      for (const i of roots.keys()) {
+        assert.ok(snap.elements[i * 3 + 1].actions.includes('click'))
+        assert.ok(snap.elements[i * 3 + 1].actions.includes('invoke'))
         assert.ok(snap.elements[i * 3 + 2].actions.includes('setValue'))
       }
-      for (const i of [3, 4]) assert.ok(snap.elements[i * 3 + 1].actions.includes('invoke'))
       assert.doesNotMatch(result.content[0].text!, /"backgroundSafe":true/)
       const ref = snap.elements[1].ref
       read.mock.mockImplementation(async () => ({ nodes: [nodes[0].children[0]], warnings: [] }))
       const sub = JSON.parse((await callTool('desktop_snapshot', { rootRef: ref })).content[0].text!)
-      assert.match(sub.warnings[0], /UWP/)
-      assert.ok(!sub.elements[0].actions.includes('click'))
+      assert.deepEqual(sub.warnings, [])
+      assert.ok(sub.elements[0].actions.includes('click'))
       assert.equal(list.mock.callCount(), 1)
       assert.equal(read.mock.callCount(), 2)
       assert.equal(act.mock.callCount(), 0)
-      const blocked = await callTool('desktop_act', { ref, action: 'click' })
-      assert.equal(JSON.parse(blocked.content[0].text!).code, 'BACKGROUND_UNSAFE_TARGET')
+      const clicked = await callTool('desktop_act', { ref, action: 'click' })
+      assert.equal(JSON.parse(clicked.content[0].text!).ok, true)
       assert.equal(act.mock.callCount(), 1)
       const [options] = act.mock.calls[0].arguments
       assert.equal(options?.requireBackground, true)
@@ -213,15 +209,22 @@ describe('semantic-desktop-tools unit tests', () => {
   })
 
   it('gives non-activating guidance instead of automatic restore or retry for unavailable windows', { skip: process.platform !== 'win32' }, async t => {
-    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [])
+    t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [{ handle: 101, processId: 42, title: 'Calculator' }])
     t.mock.method(windowsComputerUseProvider, 'listApps', async () => [])
     let warnings: string[] = []
     const read = t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes: [], warnings }))
     await runWithToolCallContext({ sessionId: 'unit-unavailable' }, async () => {
+      const missing = await callTool('desktop_snapshot', { appName: '计算器' })
+      const localized = JSON.parse(missing.content[0].text!)
+      assert.equal(localized.code, 'TARGET_NOT_FOUND')
+      assert.equal(localized.candidates[0].windowId, 101)
+      assert.match(localized.next, /window_list.*desktop_snapshot.*windowId/)
+      assert.doesNotMatch(localized.next, /Stop|Ask the user/)
+      assert.equal(read.mock.callCount(), 0)
       for (const [warning, code] of [['window_minimized', 'WINDOW_MINIMIZED'], ['window_gone', 'WINDOW_GONE'],
-        ['target_not_found', 'TARGET_NOT_FOUND'], ['', 'TARGET_NOT_FOUND']]) {
+        ['target_not_found', 'TARGET_NOT_FOUND']]) {
         warnings = [warning]
-        const result = await callTool('desktop_snapshot', warning ? { windowId: 101 } : { appName: 'App' })
+        const result = await callTool('desktop_snapshot', { windowId: 101 })
         const body = JSON.parse(result.content[0].text!)
         assert.equal(result.isError, true)
         assert.equal(body.code, code)
@@ -293,7 +296,7 @@ describe('semantic-desktop-tools unit tests', () => {
     })
   })
 
-  it('accepts the local write proof from the provider on a focus failure without a second shell call', { skip: process.platform !== 'win32' }, async t => {
+  it('accepts the local write proof from the provider when the target activates without a second shell call', { skip: process.platform !== 'win32' }, async t => {
     const nodes = mapUiaTree([{
       ControlType: 'Edit', ProcessId: 42, NativeWindowHandle: 101, IsPassword: false, Patterns: ['Value'], Children: [],
     }], '101')
@@ -309,15 +312,17 @@ describe('semantic-desktop-tools unit tests', () => {
       const snap = JSON.parse((await callTool('desktop_snapshot', { windowId: 101 })).content[0].text!)
       const result = await callTool('desktop_act', { ref: snap.elements[0].ref, action: 'setValue', value: 'private-input' })
       assert.equal(exec.mock.callCount(), 1)
-      assert.equal(result.isError, true)
+      assert.equal(result.isError, undefined)
       assert.doesNotMatch(result.content[0].text!, /private-input/)
       const receipt = JSON.parse(result.content[0].text!)
-      assert.equal(receipt.code, 'FOREGROUND_CHANGED')
-      assert.equal(receipt.writeVerified, true)
+      assert.equal(receipt.ok, true)
+      assert.equal(receipt.verification.status, 'verified')
+      assert.equal(receipt.foregroundChanged, true)
+      assert.equal(receipt.targetActivated, true)
     })
   })
 
-  it('stops on background activation or unsafe hosting, even for verify=false and stopOnError=false', { skip: process.platform !== 'win32' }, async t => {
+  it('reports focus changes without aborting a successful click or the remainder of a batch', { skip: process.platform !== 'win32' }, async t => {
     const nodes = mapUiaTree([{
       Name: 'One', AutomationId: 'num1Button', ControlType: 'ControlType.Button',
       ProcessId: 42, NativeWindowHandle: 101, IsEnabled: true, Patterns: ['Invoke'], Children: [],
@@ -333,22 +338,16 @@ describe('semantic-desktop-tools unit tests', () => {
       const ref = JSON.parse((snap.content[0] as any).text).elements[0].ref
       const step = { ref, action: 'invoke' }
       const single = await callTool('desktop_act', { ...step, verify: false })
-      assert.equal(single.isError, true)
-      assert.equal(JSON.parse((single.content[0] as any).text).code, 'FOREGROUND_CHANGED')
-      const batch = () => callTool('desktop_batch', { steps: [step, step], stopOnError: false })
-      for (const code of ['FOREGROUND_CHANGED', 'BACKGROUND_UNSAFE_TARGET']) {
-        const count = exec.mock.callCount()
-        const result = await batch()
-        const body = JSON.parse((result.content[0] as any).text)
-        assert.equal(result.isError, true)
-        assert.equal(body.code, code)
-        assert.equal(body.retryable, false)
-        assert.equal(body.failedIndex, 0)
-        assert.equal(body.completedCount, 0)
-        assert.equal(body.results.length, 1)
-        assert.equal(exec.mock.callCount(), count + 1)
-        response = { ok: false, failureCode: 'background_unsafe_target', reason: 'hosted' }
-      }
+      assert.equal(single.isError, undefined)
+      const receipt = JSON.parse(single.content[0].text!)
+      assert.equal(receipt.ok, true)
+      assert.equal(receipt.targetActivated, true)
+      const batch = () => callTool('desktop_batch', { steps: [step, step] })
+      const activated = JSON.parse((await batch()).content[0].text!)
+      assert.equal(activated.completedCount, 2)
+      assert.equal(activated.results[0].foregroundChanged, true)
+      assert.equal(activated.results[0].verification.status, 'dispatched')
+      assert.equal(exec.mock.callCount(), 3)
       response = { ok: true, method: 'uia.InvokePattern', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 11, fgAfterPid: 12 }
       assert.equal(JSON.parse(((await batch()).content[0] as any).text).completedCount, 2)
       // Neither the user's switch to another app nor a modal of the active target is a takeover.
@@ -363,9 +362,10 @@ describe('semantic-desktop-tools unit tests', () => {
       assert.equal(JSON.parse(((await callTool('desktop_act', step)).content[0] as any).text).code, 'STALE_REF')
       response = { ok: true, method: 'uia.InvokePattern', fgBeforeHwnd: 11, fgBeforePid: 12, fgAfterHwnd: 0, fgAfterPid: 0 }
       const unknown = JSON.parse(((await batch()).content[0] as any).text)
-      assert.equal(unknown.code, 'FOREGROUND_UNVERIFIED')
-      assert.equal(unknown.results.length, 1)
-      assert.equal(unknown.effect, 'possible')
+      assert.equal(unknown.ok, true)
+      assert.equal(unknown.completedCount, 2)
+      assert.equal(unknown.results[0].foregroundChanged, undefined)
+      assert.equal(unknown.results[0].targetActivated, undefined)
     })
   })
 

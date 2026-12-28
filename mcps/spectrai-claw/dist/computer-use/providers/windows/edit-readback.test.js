@@ -151,40 +151,49 @@ if (Match-Edit '') { throw 'missing buffer' }
         element.raw = { Value: '' };
         assert.equal((await run({ ...uia, localObserved: false }, { action: 'clear' })).ok, true);
     });
-    it('keeps both focus failures and attaches only exact, already observed text evidence', async (t) => {
+    it('keeps dispatch and exact write verification independent from focus observations', async (t) => {
         const { run, find } = fixture(t);
-        for (const [focus, code] of [[unknown, 'foreground_unverified'], [activated, 'foreground_changed']]) {
+        for (const focus of [unknown, activated]) {
             for (const [write, method] of [[native, 'win32_wm_gettext'], [uia, 'uia_local_value_reread']]) {
                 const res = await run({ ...write, ...focus });
-                assert.equal(res.ok, false);
-                assert.equal(res.failure?.code, code);
-                assert.deepEqual(res.verification, { attempted: true, passed: true, method });
+                assert.equal(res.ok, true);
+                assert.equal(res.foregroundChanged, focus === activated ? true : undefined);
+                assert.equal(res.verification?.method, method);
+                assert.equal(res.verification?.passed, true);
             }
-            for (const write of [{ ...native, editTextMatched: false }, { ...uia, localObserved: false },
-                { ...uia, afterValue: value + 'suffix' }, { ...uia, afterValue: null }]) {
-                const res = await run({ ...write, ...focus }, { strictRef: false });
-                assert.equal(res.failure?.code, code);
-                assert.equal(res.verification, undefined);
+            for (const write of [{ ...native, editTextMatched: false }, { ...uia, afterValue: value + 'suffix' }, { ...uia, afterValue: null }]) {
+                assert.equal((await run({ ...write, ...focus })).failure?.code, 'verification_failed');
             }
-            assert.equal((await run({ ...native, ...focus }, { verify: false })).verification, undefined);
+            assert.equal((await run({ ...native, ...focus }, { verify: false })).verification?.attempted, false);
         }
         assert.equal(find.mock.callCount(), 0);
     });
-    it('does not certify a password, failed dispatch, or non-text action on focus failure', async (t) => {
+    it('does not certify a password or a failed dispatch after focus changes', async (t) => {
         const { run, element } = fixture(t);
         const stale = await run({ ...native, ...activated, ok: false, failureCode: 'stale_ref' });
         assert.equal(stale.failure?.code, 'stale_ref');
         assert.equal(stale.verification, undefined);
-        const button = mapUiaTree({ ControlType: 'Button', ProcessId: 42, NativeWindowHandle: 100, Patterns: ['Invoke'] })[0];
-        const click = await run({ ...uia, ...activated, method: 'uia.InvokePattern' }, { action: 'invoke', element: button });
-        assert.equal(click.failure?.code, 'foreground_changed');
-        assert.equal(click.verification, undefined);
         element.isPassword = true;
         for (const write of [native, uia]) {
-            const res = await run({ ...write, ...unknown });
-            assert.equal(res.failure?.code, 'foreground_unverified');
-            assert.equal(res.verification, undefined);
-            assert.equal((await run(write)).verification?.unobserved, true);
+            assert.equal((await run({ ...write, ...unknown })).verification?.unobserved, true);
         }
+    });
+    it('checks the frame owner separately from the UWP control process without HID fallback', async (t) => {
+        const { run, script } = fixture(t);
+        const child = { ControlType: 'Button', ProcessId: 52, AutomationId: 'num3Button', Patterns: ['Invoke'] };
+        const frame = { ControlType: 'Window', ClassName: 'ApplicationFrameWindow', ProcessId: 42, NativeWindowHandle: 100 };
+        const button = mapUiaTree({ ...frame, Children: [child] })[0].children[0];
+        const click = await run({ ...activated, method: 'uia.InvokePattern' }, { action: 'invoke', element: button });
+        assert.equal(click.ok, true);
+        assert.equal(click.verification?.method, 'dispatch_only');
+        const dispatch = script();
+        assert.ok(dispatch);
+        assert.match(dispatch, /RootProcessId = 42\b/);
+        assert.match(dispatch, /\n  ProcessId = 52\b/);
+        assert.match(dispatch, /\$allowFallback = \$false/);
+        assert.doesNotMatch(dispatch, /activation_risk|background_unsafe_target/);
+        const sub = mapUiaTree({ ...child, RootProcessId: 42, RootWindowHandle: 100 }, '100', [0, 1])[0];
+        assert.equal(sub.rootProcessId, 42);
+        assert.equal(sub.processId, 52);
     });
 });

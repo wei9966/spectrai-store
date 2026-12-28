@@ -177,6 +177,7 @@ export function mapUiaNode(
   path?: number[],
   windowId?: string,
   inheritedRootHandle?: number,
+  inheritedRootProcessId?: number,
 ): ElementNode {
   const raw = asRecord(rawValue)
   const walkerIndex = asNumber(raw.WalkerIndex ?? raw.walkerIndex)
@@ -190,6 +191,7 @@ export function mapUiaNode(
   const controlTypeRaw = asString(raw.ControlType ?? raw.controlType)
   const controlType = normalizeControlType(controlTypeRaw)
   const processId = asNumber(raw.ProcessId ?? raw.processId)
+  const rootProcessId = inheritedRootProcessId ?? asNumber(raw.RootProcessId ?? raw.rootProcessId) ?? processId
   const nativeWindowHandle = asNumber(raw.NativeWindowHandle ?? raw.nativeWindowHandle ?? raw.Handle ?? raw.handle)
   const rootWindowHandle = asNumber(raw.RootWindowHandle ?? raw.rootWindowHandle)
     ?? inheritedRootHandle
@@ -231,7 +233,7 @@ export function mapUiaNode(
   const children = (childValues as unknown[]).map((child, childIndex) => {
     const childRaw = asRecord(child)
     const childIdx = asNumber(childRaw.WalkerIndex ?? childRaw.walkerIndex) ?? childIndex
-    return mapUiaNode(child, childIdx, [...effectivePath, childIdx], resolvedWindowId, rootWindowHandle)
+    return mapUiaNode(child, childIdx, [...effectivePath, childIdx], resolvedWindowId, rootWindowHandle, rootProcessId)
   })
 
   return {
@@ -251,6 +253,7 @@ export function mapUiaNode(
     processId,
     nativeWindowHandle,
     rootWindowHandle,
+    rootProcessId,
     runtimeId,
     windowId: resolvedWindowId,
     bounds,

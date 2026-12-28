@@ -10,7 +10,7 @@ export declare function inferElementCapability(input: {
     nativeWindowHandle?: number;
     bounds?: Bounds;
 }): ElementCapability;
-export declare function mapUiaNode(rawValue: unknown, index?: number, path?: number[], windowId?: string, inheritedRootHandle?: number): ElementNode;
+export declare function mapUiaNode(rawValue: unknown, index?: number, path?: number[], windowId?: string, inheritedRootHandle?: number, inheritedRootProcessId?: number): ElementNode;
 export declare function mapUiaTree(rawValue: unknown, windowId?: string, basePath?: number[]): ElementNode[];
 export declare function flattenElements(nodes: ElementNode[]): ElementNode[];
 export declare function scoreElementSelector(element: ElementNode, selector: ElementSelector): number;
