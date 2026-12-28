@@ -1025,6 +1025,17 @@ function Find-StrictWindowElement([int64]$hwndVal, [int]$expectedPid) {
   } catch { return $null }
 }
 
+# UIA siblings can appear/disappear between batch steps (e.g. Calculator's expression).
+# Only locate the very same button, inside the checked HWND, before dispatch.
+function Resolve-ButtonPath($root, $atPath) {
+  if ($actionKind -notin @('invoke', 'click') -or $meta.ControlType -ne 'Button' -or
+      -not $meta.RuntimeId -or -not $meta.AutomationId -or $meta.ProcessId -le 0) { return $atPath }
+  if ($null -ne $atPath -and ($atPath.GetRuntimeId() -join '.') -eq $meta.RuntimeId) { return $atPath }
+  $id = [int[]]($meta.RuntimeId.Split('.'))
+  $same = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::RuntimeIdProperty, $id)
+  return $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $same)
+}
+
 function Resolve-StrictTarget {
   # A UWP frame can host controls in another process. Verify the HWND owner here and the control PID below.
   $winStatus = [Win32Semantic2]::CheckWindow([int64]$meta.RootWindowHandle, [uint32]$meta.RootProcessId)
@@ -1037,6 +1048,7 @@ function Resolve-StrictTarget {
   try {
     $cur = Find-StrictWindowElement ([int64]$meta.RootWindowHandle) ([int]$meta.RootProcessId)
     if ($null -eq $cur) { $result.failureCode = 'window_gone'; $result.reason = 'window_gone'; return $null }
+    $root = $cur
     $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
     for ($lvl = 1; $lvl -lt $meta.Path.Count; $lvl++) {
       $wantedIdx = [int]$meta.Path[$lvl]
@@ -1044,12 +1056,14 @@ function Resolve-StrictTarget {
       for ($step = 0; $step -lt $wantedIdx -and $null -ne $child; $step++) {
         $child = $walker.GetNextSibling($child)
       }
-      if ($null -eq $child) {
-        $result.failureCode = 'stale_ref'
-        $result.reason = "stale_ref:path_missing_at_$lvl"
-        return $null
-      }
       $cur = $child
+      if ($null -eq $cur) { break }
+    }
+    $cur = Resolve-ButtonPath $root $cur
+    if ($null -eq $cur) {
+      $result.failureCode = 'stale_ref'
+      $result.reason = "stale_ref:path_missing_at_$lvl"
+      return $null
     }
     $c = $cur.Current
     if ($meta.ProcessId -gt 0 -and $c.ProcessId -ne [int]$meta.ProcessId) {

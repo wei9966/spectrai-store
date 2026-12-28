@@ -178,6 +178,38 @@ if (Match-Edit '') { throw 'missing buffer' }
             assert.equal((await run({ ...write, ...unknown })).verification?.unobserved, true);
         }
     });
+    it('matches the same button under its original window after a sibling disappears, never by label alone', async (t) => {
+        const { run, script } = fixture(t);
+        await run(native);
+        const resolver = script()?.match(/function Resolve-ButtonPath\b[\s\S]*?\r?\n}/)?.[0];
+        assert.ok(resolver);
+        const check = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+${resolver}
+$actionKind = 'invoke'
+$meta = @{ ControlType = 'Button'; RuntimeId = '42.7.12'; ProcessId = 52; AutomationId = 'num1Button' }
+$button = New-Object PSObject
+$button | Add-Member ScriptMethod GetRuntimeId { @(42,7,12) }
+$other = New-Object PSObject
+$other | Add-Member ScriptMethod GetRuntimeId { @(42,7,14) }
+$root = New-Object PSObject
+$root | Add-Member ScriptMethod FindFirst { param($scope, $cond)
+  if ($scope -ne 'Descendants' -or $cond.Property -ne [Windows.Automation.AutomationElement]::RuntimeIdProperty) { throw 'unscoped' }
+  if (($cond.Value -join '.') -eq '42.7.12') { return $button }
+}
+if ((Resolve-ButtonPath $null $button) -ne $button) { throw 'fast path' }
+if ((Resolve-ButtonPath $root $null) -ne $button -or (Resolve-ButtonPath $root $other) -ne $button) { throw 'shift' }
+$actionKind = 'setValue'
+if ($null -ne (Resolve-ButtonPath $root $null)) { throw 'write' }
+$actionKind = 'click'
+$meta.RuntimeId = '42.7.99'
+if ($null -ne (Resolve-ButtonPath $root $other)) { throw 'replaced' }
+$meta.RuntimeId = ''
+if ($null -ne (Resolve-ButtonPath $null $null)) { throw 'missing identity' }
+`;
+        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', check], { windowsHide: true, timeout: 15000 });
+    });
     it('checks the frame owner separately from the UWP control process without HID fallback', async (t) => {
         const { run, script } = fixture(t);
         const child = { ControlType: 'Button', ProcessId: 52, AutomationId: 'num3Button', Patterns: ['Invoke'] };
