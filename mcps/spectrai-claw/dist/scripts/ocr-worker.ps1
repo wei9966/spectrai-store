@@ -1,15 +1,16 @@
-param(
+﻿param(
     [string]$ImgPath,
     [int]$CaptureX,
     [int]$CaptureY,
     [int]$CaptureW,
     [int]$CaptureH,
-    [string]$OutFile
+    [string]$OutFile,
+    [string]$Lang = ''
 )
 
 # Debug: log params to a diagnostic file next to output
 $debugFile = $OutFile + '.debug.txt'
-"ImgPath=$ImgPath`nCaptureX=$CaptureX`nCaptureY=$CaptureY`nCaptureW=$CaptureW`nCaptureH=$CaptureH`nOutFile=$OutFile`nSTA=$([System.Threading.Thread]::CurrentThread.GetApartmentState())" | Set-Content $debugFile -Encoding UTF8
+"ImgPath=$ImgPath`nCaptureX=$CaptureX`nCaptureY=$CaptureY`nCaptureW=$CaptureW`nCaptureH=$CaptureH`nOutFile=$OutFile`nLang=$Lang`nSTA=$([System.Threading.Thread]::CurrentThread.GetApartmentState())" | Set-Content $debugFile -Encoding UTF8
 
 # Windows.Media.Ocr worker — must run in STA thread (powershell.exe -STA)
 Add-Type -AssemblyName 'System.Runtime.WindowsRuntime'
@@ -40,7 +41,20 @@ $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s
 $rawBmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $softBmp = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($rawBmp, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)
 
-$ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+$ocrEngine = $null
+if ($Lang -and $Lang.Trim().Length -gt 0) {
+    $want = $Lang.Trim().ToLowerInvariant()
+    $avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    $matched = $avail | Where-Object { $_.LanguageTag.ToLowerInvariant() -eq $want } | Select-Object -First 1
+    if (-not $matched) {
+        $prefix = $want.Split('-')[0]
+        $matched = $avail | Where-Object { $_.LanguageTag.ToLowerInvariant().StartsWith($prefix) } | Select-Object -First 1
+    }
+    if ($matched) {
+        $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($matched)
+    }
+}
+if (-not $ocrEngine) { $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
 if (-not $ocrEngine) { $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage('en-US') }
 $ocrResult = Await-WinRT ($ocrEngine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
 
@@ -48,16 +62,18 @@ $imgW = $decoder.PixelWidth; $imgH = $decoder.PixelHeight
 $scaleX = $imgW / $CaptureW; $scaleY = $imgH / $CaptureH
 
 $lines = @()
+$lineIdx = 0
 foreach ($line in $ocrResult.Lines) {
     foreach ($word in $line.Words) {
         $r = $word.BoundingRect
         $scrX = [int]($CaptureX + $r.X / $scaleX + $r.Width / $scaleX / 2)
         $scrY = [int]($CaptureY + $r.Y / $scaleY + $r.Height / $scaleY / 2)
-        $text = $word.Text
+        $text = $word.Text -replace '\|', ' '
         if ($text.Length -lt 1) { continue }
         $w = [int]($r.Width / $scaleX); $h = [int]($r.Height / $scaleY)
-        $lines += "$text|$scrX|$scrY|$w|$h"
+        $lines += "$text|$scrX|$scrY|$w|$h|$lineIdx"
     }
+    $lineIdx++
 }
 $lines -join "`n" | Set-Content -Path $OutFile -Encoding UTF8
 $stream.Dispose()
