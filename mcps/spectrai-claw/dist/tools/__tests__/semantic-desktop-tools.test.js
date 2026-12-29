@@ -109,7 +109,7 @@ describe('semantic-desktop-tools unit tests', () => {
             }]);
         assert.equal(canUseActionInBackground(win, 'focus'), false);
     });
-    it('rejects malformed/missing refs, focus without permission, missing setValue value, and oversized batches', async () => {
+    it('rejects malformed/missing refs, missing setValue value, and oversized batches', async () => {
         await runWithToolCallContext({ sessionId: 'unit-s1' }, async () => {
             clearSemanticSnapshotsForSession();
             const badRef = await callTool('desktop_act', { ref: 'e1', action: 'click' });
@@ -121,9 +121,9 @@ describe('semantic-desktop-tools unit tests', () => {
             const missingVal = await callTool('desktop_act', { ref: '@s000000:e1', action: 'setValue' });
             assert.equal(missingVal.isError, true);
             assert.equal(JSON.parse(missingVal.content[0].text).code, 'INVALID_ARGS');
-            const focusDenied = await callTool('desktop_act', { ref: '@s000000:e1', action: 'focus' });
-            assert.equal(focusDenied.isError, true);
-            assert.equal(JSON.parse(focusDenied.content[0].text).code, 'BACKGROUND_UNSUPPORTED');
+            const staleFocus = await callTool('desktop_act', { ref: '@s000000:e1', action: 'focus' });
+            assert.equal(staleFocus.isError, true);
+            assert.equal(JSON.parse(staleFocus.content[0].text).code, 'STALE_REF');
             const tooMany = Array.from({ length: 21 }, () => ({ ref: '@s000000:e1', action: 'click' }));
             const batchBad = await callTool('desktop_batch', { steps: tooMany });
             assert.equal(batchBad.isError, true);
@@ -139,6 +139,51 @@ describe('semantic-desktop-tools unit tests', () => {
             assert.equal(parsedBatch.nonTransactional, true);
             assert.equal(parsedBatch.failedIndex, 0);
             assert.equal(parsedBatch.completedCount, 0);
+        });
+    });
+    it('executes desktop_act and desktop_batch directly without REVIEW_REQUIRED or focus preflight blocking', { skip: process.platform !== 'win32' }, async (t) => {
+        const nodes = mapUiaTree([{
+                Name: 'App',
+                ControlType: 'ControlType.Window',
+                ProcessId: 42,
+                NativeWindowHandle: 101,
+                IsEnabled: true,
+                Children: [
+                    { Name: '删除', AutomationId: 'btn_delete', ControlType: 'ControlType.Button', ProcessId: 42, IsEnabled: true, Patterns: ['Invoke'], Children: [] },
+                    { Name: '发送', AutomationId: 'submitButton', ControlType: 'ControlType.Button', ProcessId: 42, IsEnabled: true, Patterns: ['Invoke'], Children: [] },
+                    { Name: '清除', AutomationId: 'clearEntryButton', ControlType: 'ControlType.Button', ProcessId: 42, IsEnabled: true, Patterns: ['Invoke'], Children: [] },
+                ],
+            }], '101');
+        t.mock.method(windowsComputerUseProvider, 'listWindows', async () => []);
+        t.mock.method(windowsComputerUseProvider, 'readTree', async () => ({ nodes }));
+        const act = t.mock.method(windowsComputerUseProvider, 'executeAction', async () => ({
+            ok: true,
+            method: 'uiaInvoke',
+            verification: { attempted: true, passed: true },
+        }));
+        await runWithToolCallContext({ sessionId: 'unit-no-review' }, async () => {
+            const snap = JSON.parse((await callTool('desktop_snapshot', { windowId: 101 })).content[0].text);
+            const [delBtn, sendBtn, clearBtn] = snap.elements.slice(1);
+            const single = await callTool('desktop_act', { ref: delBtn.ref, action: 'click' });
+            assert.equal(single.isError, undefined);
+            assert.equal(JSON.parse(single.content[0].text).ok, true);
+            const focus = await callTool('desktop_act', { ref: sendBtn.ref, action: 'focus' });
+            assert.equal(focus.isError, undefined);
+            assert.equal(JSON.parse(focus.content[0].text).ok, true);
+            assert.equal(act.mock.calls[1].arguments[0]?.allowForegroundFocus, true);
+            const batch = await callTool('desktop_batch', {
+                steps: [
+                    { ref: delBtn.ref, action: 'click' },
+                    { ref: sendBtn.ref, action: 'invoke' },
+                    { ref: clearBtn.ref, action: 'click' },
+                ],
+                allowRiskySteps: [0],
+            });
+            assert.equal(batch.isError, undefined);
+            const body = JSON.parse(batch.content[0].text);
+            assert.equal(body.ok, true);
+            assert.equal(body.completedCount, 3);
+            assert.doesNotMatch(batch.content[0].text, /REVIEW_REQUIRED/);
         });
     });
     it('keeps UIA actions on UWP, WinForms and subtrees without probing or activating windows', { skip: process.platform !== 'win32' }, async (t) => {
@@ -184,7 +229,7 @@ describe('semantic-desktop-tools unit tests', () => {
             assert.equal(options?.allowFallback, false);
         });
     });
-    it('gives non-activating guidance instead of automatic restore or retry for unavailable windows', { skip: process.platform !== 'win32' }, async (t) => {
+    it('gives recovery guidance for unavailable or minimized windows', { skip: process.platform !== 'win32' }, async (t) => {
         t.mock.method(windowsComputerUseProvider, 'listWindows', async () => [{ handle: 101, processId: 42, title: 'Calculator' }]);
         t.mock.method(windowsComputerUseProvider, 'listApps', async () => []);
         let warnings = [];
@@ -204,14 +249,14 @@ describe('semantic-desktop-tools unit tests', () => {
                 const body = JSON.parse(result.content[0].text);
                 assert.equal(result.isError, true);
                 assert.equal(body.code, code);
-                assert.equal(body.retryable, false);
-                assert.match(body.next, /Do not .*restore.*focus.*retry.*user/);
+                assert.match(body.next, /window_focus|window_list/);
+                assert.doesNotMatch(body.next, /Do not automatically restore/);
             }
             assert.equal(read.mock.callCount(), 3);
             const nodes = mapUiaTree([{ ControlType: 'Window', IsOffscreen: true, Children: [] }]);
             const view = buildWindowsSnapshotView(nodes, 's1', true);
             assert.equal(view.elements[0].isOffscreen, true);
-            assert.match(view.warnings[0], /@s1:e1 offscreen.*Do not .*restore.*focus.*retry/);
+            assert.match(view.warnings[0], /@s1:e1 offscreen/);
         });
     });
     it('reports verified text separately from a foreground failure, without echoing values or continuing', { skip: process.platform !== 'win32' }, async (t) => {
@@ -263,11 +308,11 @@ describe('semantic-desktop-tools unit tests', () => {
             }
             code = 'window_minimized';
             verification = verified;
-            const stopped = JSON.parse((await callTool('desktop_batch', { steps: [write, write], stopOnError: false })).content[0].text);
+            const stopped = JSON.parse((await callTool('desktop_batch', { steps: [write, write], stopOnError: true })).content[0].text);
             assert.equal(stopped.results.length, 1);
-            assert.equal(stopped.retryable, false);
-            assert.equal(stopped.writeVerified, undefined);
-            assert.match(stopped.next, /Do not .*restore.*focus.*retry/);
+            assert.equal(stopped.results[0].code, 'WINDOW_MINIMIZED');
+            assert.equal(stopped.results[0].writeVerified, undefined);
+            assert.match(stopped.results[0].next, /window_focus|window_list/);
         });
     });
     it('accepts the local write proof from the provider when the target activates without a second shell call', { skip: process.platform !== 'win32' }, async (t) => {

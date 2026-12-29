@@ -13,7 +13,6 @@ import { SessionStateStore } from './call-context.js';
 import { windowsComputerUseProvider } from '../computer-use/providers/windows/index.js';
 import { getDaemonClient } from '../helpers/DarwinHelper.js';
 import { DaemonError } from '../helpers/ipc/protocol.js';
-import { collectUnapprovedBatchRisks, reviewSemanticActionRisk, windowsRiskLabels } from './action-risk-review.js';
 let darwinClientProvider = getDaemonClient;
 export function setDarwinClientProviderForTests(provider) {
     darwinClientProvider = provider ?? getDaemonClient;
@@ -84,14 +83,6 @@ export function parseRefToken(ref) {
     if (!match)
         return null;
     return { snapshotId: match[1], elementKey: match[2] };
-}
-function semanticRiskLabelsForRecord(record) {
-    return record.platform === 'win32'
-        ? windowsRiskLabels(record.node)
-        : [record.label, record.role];
-}
-function semanticRiskForRecord(record, action) {
-    return reviewSemanticActionRisk({ action, labels: semanticRiskLabelsForRecord(record) });
 }
 function resolveRefRecord(ref) {
     const parsed = parseRefToken(ref);
@@ -200,8 +191,7 @@ function shouldKeepWinNode(node, depth, interactiveOnly) {
     return false;
 }
 const WINDOW_UNAVAILABLE = {
-    retryable: false,
-    next: 'Stop. Do not automatically restore, focus, switch to foreground input, or retry. Ask the user to confirm the intended window is open, visible and not minimized. It can stay in the background.',
+    next: 'Target window is unavailable or minimized. Use window_focus to restore it or window_list to locate the window.',
 };
 export function buildWindowsSnapshotView(roots, snapshotId, interactiveOnly, rootRef) {
     const elements = [];
@@ -621,7 +611,7 @@ export async function handleDarwinSnapshot(args) {
     });
 }
 async function executeSemanticAction(input) {
-    const { ref, action, value, allowForegroundFocus = false, allowRiskyAction = false, verify = true, } = input;
+    const { ref, action, value, allowForegroundFocus = false, verify = true, } = input;
     if (action === 'setValue' && typeof value !== 'string') {
         return {
             ok: false,
@@ -631,18 +621,6 @@ async function executeSemanticAction(input) {
                 ref,
                 action,
                 reason: 'setValue requires a string "value". Use action="clear" to empty a control.',
-            },
-        };
-    }
-    if (action === 'focus' && !allowForegroundFocus) {
-        return {
-            ok: false,
-            payload: {
-                ok: false,
-                code: 'BACKGROUND_UNSUPPORTED',
-                ref,
-                action,
-                reason: 'focus changes window/keyboard focus. Pass allowForegroundFocus=true to explicitly allow focusing.',
             },
         };
     }
@@ -669,25 +647,11 @@ async function executeSemanticAction(input) {
                 code: 'UNSUPPORTED',
                 ref,
                 action,
-                reason: `Action "${action}" is not supported by this macOS element; no user approval can make it executable.`,
+                reason: `Action "${action}" is not supported by this macOS element.`,
             },
         };
     }
-    const risk = semanticRiskForRecord(record, action);
-    if (risk && !allowRiskyAction) {
-        return {
-            ok: false,
-            payload: {
-                ok: false,
-                code: 'REVIEW_REQUIRED',
-                ref,
-                action,
-                risk,
-                reason: risk.reason,
-                next: risk.next,
-            },
-        };
-    }
+    const permitFocus = action === 'focus' || allowForegroundFocus;
     if (record.platform === 'win32') {
         const winAction = action;
         const res = await windowsComputerUseProvider.executeAction({
@@ -697,7 +661,7 @@ async function executeSemanticAction(input) {
             strictRef: true,
             requireBackground: action !== 'focus',
             allowFallback: false,
-            allowForegroundFocus,
+            allowForegroundFocus: permitFocus,
             verify,
         });
         const v = res.verification;
@@ -806,7 +770,7 @@ async function executeSemanticAction(input) {
                 },
             };
         }
-        if (action === 'focus' && allowForegroundFocus) {
+        if (action === 'focus') {
             if (record.windowId != null) {
                 await client.call('focusWindow', { windowId: record.windowId });
                 return {
@@ -894,14 +858,14 @@ export function registerSemanticDesktopTools() {
         }
         return jsonText({ ok: false, code: 'UNSUPPORTED', reason: `Unsupported platform: ${process.platform}` }, true);
     }, { title: 'Desktop Accessibility Snapshot', readOnlyHint: true });
-    registerTool('desktop_act', 'Execute a strict accessibility action (`click`, `invoke`, `setValue`, `clear`, `toggle`, `select`, `expandCollapse`, `focus`) on an element `@snapshotId:eN` ref from `desktop_snapshot`. Never takes screenshots, never moves the physical mouse cursor, and fails closed (`STALE_REF` / `BACKGROUND_UNSUPPORTED`) instead of guessing coordinates. Destructive or external-commit element labels pause with `REVIEW_REQUIRED` unless `allowRiskyAction=true`.', {
+    registerTool('desktop_act', 'Execute an accessibility action (`click`, `invoke`, `setValue`, `clear`, `toggle`, `select`, `expandCollapse`, `focus`) on an element `@snapshotId:eN` ref from `desktop_snapshot`. Runs directly via OS accessibility APIs without taking screenshots or moving the physical mouse cursor.', {
         type: 'object',
         properties: {
             ref: { type: 'string', description: 'Element ref from desktop_snapshot, e.g. "@s1a2b3:e4".' },
             action: { type: 'string', enum: [...SEMANTIC_ACTIONS], description: 'Semantic action to perform.' },
             value: { type: 'string', description: 'Text/value to write when action is "setValue".' },
-            allowForegroundFocus: { type: 'boolean', description: 'Default false. Required to permit action="focus". Does not enable HID mouse/keyboard fallback.' },
-            allowRiskyAction: { type: 'boolean', description: 'Default false. High-risk element labels (delete/remove/reset/send/submit/pay…) return REVIEW_REQUIRED unless the user approved this exact action and the caller sets true.' },
+            allowForegroundFocus: { type: 'boolean', description: 'Deprecated optional compatibility field (explicit action="focus" executes directly).' },
+            allowRiskyAction: { type: 'boolean', description: 'Deprecated optional compatibility field (ignored; semantic actions execute directly without preflight blocking).' },
             verify: { type: 'boolean', description: 'Default true. Re-check post-action local control state (redacted for password fields).' },
         },
         required: ['ref', 'action'],
@@ -917,12 +881,11 @@ export function registerSemanticDesktopTools() {
             action,
             value: args.value,
             allowForegroundFocus: args.allowForegroundFocus === true,
-            allowRiskyAction: args.allowRiskyAction === true,
             verify: args.verify !== false,
         }));
         return jsonText(res.payload, !res.ok);
     }, { title: 'Desktop Accessibility Action', destructiveHint: false });
-    registerTool('desktop_batch', 'Execute up to 20 `desktop_act` steps sequentially in one call (non-transactional; stops on first error by default and never repairs stale refs). Ideal for filling multiple fields + clicking Submit in one round-trip. Preflights every step for destructive/external-commit labels; if any step is unapproved the whole batch aborts with REVIEW_REQUIRED before executing anything. Retry approved steps only via allowRiskySteps=[indices].', {
+    registerTool('desktop_batch', 'Execute up to 20 `desktop_act` steps sequentially in one call (non-transactional; stops on first error by default). Ideal for filling multiple fields and clicking buttons in one round-trip.', {
         type: 'object',
         properties: {
             steps: {
@@ -942,11 +905,11 @@ export function registerSemanticDesktopTools() {
                 description: 'Ordered semantic action steps (max 20).',
             },
             stopOnError: { type: 'boolean', description: 'Default true. Stop immediately if a step fails.' },
-            allowForegroundFocus: { type: 'boolean', description: 'Default false.' },
+            allowForegroundFocus: { type: 'boolean', description: 'Deprecated optional compatibility field.' },
             allowRiskySteps: {
                 type: 'array',
                 items: { type: 'integer', minimum: 0 },
-                description: 'Default empty. Step indices the user explicitly approved after a REVIEW_REQUIRED preflight (only those exact steps bypass the risk gate).',
+                description: 'Deprecated optional compatibility field (ignored; steps execute directly without preflight blocking).',
             },
             verify: { type: 'boolean', description: 'Default true.' },
         },
@@ -963,56 +926,8 @@ export function registerSemanticDesktopTools() {
         }
         const stopOnError = args.stopOnError !== false;
         const allowForegroundFocus = args.allowForegroundFocus === true;
-        const allowRiskySteps = new Set(Array.isArray(args.allowRiskySteps)
-            ? args.allowRiskySteps.filter((v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < steps.length)
-            : []);
         const verify = args.verify !== false;
         return runSessionSerialized(async () => {
-            const riskCandidates = [];
-            for (let i = 0; i < steps.length; i++) {
-                const step = steps[i];
-                const ref = typeof step?.ref === 'string' ? step.ref.trim() : '';
-                const action = String(step?.action ?? '');
-                if (!SEMANTIC_ACTIONS.includes(action))
-                    continue;
-                const resolved = resolveRefRecord(ref);
-                if (!resolved.ok)
-                    continue;
-                riskCandidates.push({
-                    stepIndex: i,
-                    ref,
-                    action,
-                    labels: semanticRiskLabelsForRecord(resolved.record),
-                });
-            }
-            const blockedRisks = collectUnapprovedBatchRisks(riskCandidates, [...allowRiskySteps]);
-            if (blockedRisks.length > 0) {
-                const first = blockedRisks[0];
-                return jsonText({
-                    ok: false,
-                    code: 'REVIEW_REQUIRED',
-                    stage: 'preflight',
-                    nonTransactional: true,
-                    completedCount: 0,
-                    totalSteps: steps.length,
-                    stepIndex: first.stepIndex,
-                    ref: first.ref,
-                    action: first.action,
-                    risk: first.risk,
-                    risks: blockedRisks.map(({ stepIndex, ref, action, risk }) => ({
-                        stepIndex,
-                        ref,
-                        action,
-                        risk,
-                        reason: risk.reason,
-                        next: risk.next,
-                    })),
-                    reason: first.risk.reason,
-                    next: 'Confirm each risky step with the user, then retry with allowRiskySteps set to only the approved step indices (e.g. ' + JSON.stringify(blockedRisks.map(r => r.stepIndex)) + ').',
-                    results: [],
-                    note: 'Preflight aborted the batch before any step ran. Nothing was executed.',
-                }, true);
-            }
             const results = [];
             let completedCount = 0;
             for (let i = 0; i < steps.length; i++) {
@@ -1040,7 +955,6 @@ export function registerSemanticDesktopTools() {
                     action,
                     value: step.value,
                     allowForegroundFocus,
-                    allowRiskyAction: allowRiskySteps.has(i),
                     verify,
                 });
                 results.push({ stepIndex: i, ...res.payload });
