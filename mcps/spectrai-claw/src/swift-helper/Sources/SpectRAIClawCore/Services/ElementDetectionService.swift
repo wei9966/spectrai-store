@@ -249,7 +249,7 @@ public final class ElementDetectionService: @unchecked Sendable {
             windowBounds = nil
         }
 
-        let screenshotResult: (path: String, width: Int, height: Int, displayBounds: CGRect)?
+        let screenshotResult: ScreenCaptureService.CaptureResult?
         if skipCapture {
             screenshotResult = nil
         } else {
