@@ -163,16 +163,6 @@ Windows 端为纯 Node 实现，工具直接经 PowerShell + UIA 操作，无 da
 
 > Windows 操作准确性（UIA 语义过滤 / OCR 锚定 UIA / 动作后验证）见下方「已知局限 → Windows 操作准确性改造」。
 
-### 语义动作安全预检（`desktop_act` / `desktop_batch`）
-
-借鉴 Skydive 的 Guardian 动作前安全评审，语义动作在派发给系统前先做确定性预检：
-
-- `click` / `invoke` / `toggle` / `select` / `expandCollapse` 的目标 `name` / `label` / `automationId`（macOS 为 `label` / `role`；Windows 的 UIA 控件值不参与判断）命中破坏性词（delete / remove / reset / 删除 / 卸载 / 格式化…）或对外提交词（submit / send / pay / 提交 / 发送 / 支付…）时，返回 `REVIEW_REQUIRED` 并附 `risk`，不执行动作。`automationId` 的 `btn_delete`、`deleteButton` 之类都会命中。
-- `desktop_batch` 会先预检全部步骤；未获授权的风险步骤整批中止（`stage: "preflight"`、`completedCount: 0`、`risks` 列出全部未授权步骤），避免跑到半途才发现破坏性步骤。
-- 用户确认具体动作后：单步 `desktop_act` 用 `allowRiskyAction: true` 重试；`desktop_batch` 只把已确认的步骤索引传给 `allowRiskySteps: [i, …]`，未在列表中的风险步骤仍会拦住整批。
-- ref 仍必须 fresh（原 5 分钟快照规则不变）；macOS strictBackground 的标签校验改为精确匹配，按钮从 `Continue` 变为 `Continue and Pay` 会直接判 stale 而不是执行。
-- 仅覆盖有副作用的语义动作，不拦 `setValue` / `clear`；这是本地词法启发式，不是远端模型安全评审。
-
 ### Windows 语义动作速度/准确率
 
 - `toggle` / `expandCollapse` 验证改为对比**本次动作派发前实时读到的状态**，同一快照 ref 连续操作不再每隔一次误报 `VERIFICATION_FAILED`。

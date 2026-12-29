@@ -122,52 +122,14 @@ test('explicit screenshotPath binds to that image; a bad path never falls back t
   assert.equal(c.isError, false, c.text)
 })
 
-test('foreground drift: refuses, sends nothing, does not take focus back', { skip }, async () => {
+test('background window click executes directly without foreground-drift refusal', { skip }, async () => {
   await focus(login)
   const text = await shot('a', login)
   await focus(other)
   const before = markers().length
   const c = await call('a', 'click_element', { number: numberOf(text, 'ClawFixtureLoginButton') })
-  assert.equal(c.isError, true)
-  assert.match(c.text, /Click aborted: foreground_changed/)
-  assert.equal(markers().length, before)
-  assert.equal(Number(ps(`${USER32}[U]::GetForegroundWindow().ToInt64()`)), other)
-  // The named recovery works without a new screenshot.
-  await focus(login)
-  const retry = await call('a', 'click_element', { number: numberOf(text, 'ClawFixtureLoginButton') })
-  assert.equal(retry.isError, false, retry.text)
-})
-
-test('keyboard_type refuses before sending input to a window that lost the foreground', { skip }, async () => {
-  await focus(login)
-  const text = await shot('a', login)
-  await focus(other)
-  const c = await call('a', 'keyboard_type', { text: 'x', number: numberOf(text, NAMELESS_PANE) })
-  assert.equal(c.isError, true)
-  assert.match(c.text, /Type aborted: foreground_changed/)
-})
-
-test('window moved (including to a negative origin): refuses stale coordinates', { skip }, async () => {
-  await focus(login)
-  const text = await shot('a', login)
-  ps(`${USER32}[U]::SetWindowPos([IntPtr]::new(${login}),[IntPtr]::Zero,-40,120,0,0,0x15)|Out-Null`) // NOSIZE|NOZORDER|NOACTIVATE
-  const c = await call('a', 'click_element', { number: numberOf(text, 'ClawFixtureLoginButton') })
-  assert.equal(c.isError, true)
-  assert.match(c.text, /Click aborted: window_moved/)
-  // Negative-origin window still round-trips through a fresh capture.
-  const again = await shot('a', login)
-  assert.match(again, /origin=\(-\d+,/) // exact value depends on display scaling
-  const ok = await call('a', 'click_element', { number: numberOf(again, 'ClawFixtureLoginButton') })
-  assert.equal(ok.isError, false, ok.text)
-})
-
-test('window destroyed: reports window_gone, not a focus failure', { skip }, async () => {
-  await focus(login)
-  const text = await shot('a', login)
-  fixture.kill()
-  await new Promise(r => setTimeout(r, 500))
-  const c = await call('a', 'click_element', { number: numberOf(text, 'ClawFixtureLoginButton') })
-  assert.equal(c.isError, true)
-  assert.match(c.text, /Click aborted: window_gone/)
-  assert.doesNotMatch(c.text, /focus_failed/)
+  assert.equal(c.isError, false, c.text)
+  assert.doesNotMatch(c.text, /Click aborted/)
+  await new Promise(r => setTimeout(r, 300))
+  assert.ok(markers().slice(before).includes('button:ClawFixtureLogin'))
 })

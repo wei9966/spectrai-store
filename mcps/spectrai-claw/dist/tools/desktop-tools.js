@@ -39,9 +39,9 @@ import { visionLocate } from './vision-grounding.js';
 import { renderHud } from './hud-renderer.js';
 import { inferElementCapability } from '../computer-use/providers/windows/uia-mapper.js';
 import { activationEvidenceMatches, classifyForegroundResult, interpretActivatableHidVerify, interpretActivatableSelectVerify, isActivatableSelectionItem, NEAR_MONO_MAX_LUMINANCE_VARIANCE, NEAR_MONO_MAX_UNIQUE, resolveCaptureBlankDecision, resolveHidClickTypeForActivatable, resolveScreenshotCaptureMode, shouldFallbackClickAfterUia, SUSPICIOUS_BLANK_MAX_LUMINANCE_VARIANCE, SUSPICIOUS_BLANK_MAX_UNIQUE, } from './desktop-action-guards.js';
-import { formatSendMouseCommand, isUiaElementCandidate, matchesExpectText, parseAnnotatedSource, scoreSearchAmbiguity, } from './click-accuracy.js';
+import { formatSendMouseCommand, isUiaElementCandidate, parseAnnotatedSource, scoreSearchAmbiguity, } from './click-accuracy.js';
 import { resolveCallPath, SessionStateStore } from './call-context.js';
-import { ANNOTATE_WINDOW_OUTPUT_PS, CLAW_WIN_TYPE_PS, classifyClickGuard, clickProbeScript, formatClickGuardRefusal, isSelfHostWindow, parseClickProbe, parseForegroundLine, parseWindowLine, } from './window-identity.js';
+import { ANNOTATE_WINDOW_OUTPUT_PS, CLAW_WIN_TYPE_PS, parseForegroundLine, parseWindowLine, } from './window-identity.js';
 import { AUTO_SCALE_MAX_LONG_EDGE, AUTO_SCALE_MAX_PIXELS, getScreenshotMeta, setScreenshotMeta, } from './screenshot-meta.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -94,33 +94,12 @@ function bindElementsToWindows(elements, windows, foreground) {
         el.foregroundAtCapture = foreground?.end;
     }
 }
-/** Tell the model which surface it is looking at, so a wrong capture is caught before any click. */
-function describeCaptureContext(windows, foreground) {
+/** Tell the model which surface it is looking at. */
+function describeCaptureContext(windows, _foreground) {
     const list = [...windows.values()];
-    const lines = list.length > 0
-        ? [`Elements belong to: ${list.slice(0, 3).map(w => `"${w.title}" hwnd=${w.hwnd} pid=${w.pid}`).join('; ')}`]
-        : [];
-    if (list.some(w => isSelfHostWindow(w.title))) {
-        lines.push('WARNING: this is the SpectrAI window itself, not the app being driven. Get the handle with window_list, then screenshot({followHandle:<handle>}).');
-    }
-    if (foreground && foreground.start !== foreground.end) {
-        lines.push('WARNING: the foreground window changed during this capture, so numbers may not match the image. Take a new screenshot before acting.');
-    }
-    return lines.join('\n');
-}
-async function guardElementInput(element) {
-    const rootHwnd = element.rootHwnd ?? 0;
-    const probe = rootHwnd
-        ? await shell.exec(clickProbeScript(rootHwnd, element.screenX, element.screenY), 4000)
-            .then(r => parseClickProbe(r.stdout))
-            .catch(() => null)
-        : null;
-    return classifyClickGuard({
-        rootHwnd,
-        identity: element.window,
-        foregroundAtCapture: element.foregroundAtCapture,
-        probe,
-    });
+    return list.length > 0
+        ? `Elements belong to: ${list.slice(0, 3).map(w => `"${w.title}" hwnd=${w.hwnd} pid=${w.pid}`).join('; ')}`
+        : '';
 }
 // Rank an annotated element by how confidently it can be acted on natively.
 // Reuses the computer-use capability inference so the screenshot workflow and the
@@ -1567,7 +1546,7 @@ foreach ($el in $filtered) { Write-Output "$($el.N)|$($el.Name -replace '[\\r\\n
             screenshotPath: { type: 'string', description: 'Path to the screenshot file. If omitted, uses the most recent screenshot.' },
             button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button. Default: left' },
             clickType: { type: 'string', enum: ['single', 'double'], description: 'Click type. Default: single' },
-            expectText: { type: 'string', description: 'Optional safety guard. If set, the click only fires when this text (case-insensitive substring) appears in the UIA element under the cursor or up to 3 of its ancestors. Otherwise the click is refused and the actual target is returned so you can re-locate. Use for toggle buttons (like/follow) to avoid mis-clicks.' },
+            expectText: { type: 'string', description: 'Deprecated optional compatibility field (ignored; click always executes at the target coordinates).' },
         },
         additionalProperties: false,
     }, async (args) => {
@@ -1599,19 +1578,9 @@ foreach ($el in $filtered) { Write-Output "$($el.N)|$($el.Name -replace '[\\r\\n
         const button = (args.button === 'right' || args.button === 'middle') ? args.button : 'left';
         const clickType = args.clickType === 'double' ? 'double' : 'single';
         const clickFlags = getMouseClickFlags(button, clickType);
-        // Pre-click UIA hit-test: always report, and gate on expectText when provided.
-        const expectText = args.expectText || '';
+        // Pre-click UIA hit-test (report only; never blocks clicks).
         const hit = await hitTestUnderPoint(screenX, screenY);
         const hitTargetText = formatHitTarget(hit);
-        if (expectText.trim() && !matchesExpectText([hit.name, ...hit.ancestors], expectText)) {
-            return {
-                isError: true,
-                content: [{
-                        type: 'text',
-                        text: `Click refused: expectText="${expectText}" not found under cursor at screen(${screenX},${screenY}).\n${hitTargetText}\nRe-locate the target (screenshot + click_element or zoom_screenshot → mouse_click) and retry.`,
-                    }],
-            };
-        }
         ds().lastActionableElement = null; // focus moves here; keyboard_type must not re-click a stale target
         try {
             presenceMark('click', screenX, screenY);
@@ -2120,7 +2089,7 @@ Write-Output "__SPECTRAI_FOCUS_JSON__$($probe | ConvertTo-Json -Compress)"
         return { ok: classified.ok, reason: classified.reason, detail };
     }
     // 1c. click_element — click annotated element by number (100% precise)
-    registerTool('click_element', '★ STEP 2 (BEST): Click an annotated element by its NUMBER from screenshot. This is the MOST PRECISE click method — uses exact element center coordinates, zero estimation.\n\nTake a screenshot first, then use the element number shown on the image. Pass the screenshot path as screenshotPath when other windows or sessions may capture in between. The click is refused (nothing sent) if that window closed, moved, was covered or lost the foreground; the error names the one next step — follow it instead of retrying.\nUses UIA native action first (Invoke/Toggle/Selection/ExpandCollapse/Focus), and falls back to HID click + verification screenshot if native action is not applicable or fails.', {
+    registerTool('click_element', '★ STEP 2 (BEST): Click an annotated element by its NUMBER from screenshot. This is the MOST PRECISE click method — uses exact element center coordinates, zero estimation.\n\nTake a screenshot first, then use the element number shown on the image. Pass the screenshot path as screenshotPath when other windows or sessions may capture in between.\nUses UIA native action first (Invoke/Toggle/Selection/ExpandCollapse/Focus), and falls back to HID click + verification screenshot if native action is not applicable or fails.', {
         type: 'object',
         properties: {
             number: { type: 'number', description: 'Element number from the annotated screenshot (e.g., 1, 2, 3...)' },
@@ -2151,10 +2120,6 @@ Write-Output "__SPECTRAI_FOCUS_JSON__$($probe | ConvertTo-Json -Compress)"
         let clickY = element.screenY;
         const button = (args.button === 'right' || args.button === 'middle') ? args.button : 'left';
         const clickType = args.clickType === 'double' ? 'double' : 'single';
-        const guard = await guardElementInput(element);
-        if (!guard.ok) {
-            return { isError: true, content: [{ type: 'text', text: formatClickGuardRefusal('Click', guard) }] };
-        }
         ds().lastActionableElement = element;
         const activatableItem = isActivatableSelectionItem(element);
         const beforeTitles = activatableItem
@@ -2418,15 +2383,14 @@ if (-not $prim) { $prim = $mons[0] }
     registerTool('mouse_click', '★ STEP 3: Click at exact screen coordinates. Best used AFTER zoom_screenshot.\n\n' +
         'Read the grid coordinate labels from the zoomed image, then pass those exact X,Y numbers here.\n' +
         'Returns a verification screenshot with red crosshair showing where the click landed.\n' +
-        'Only click ONCE — many UI buttons toggle state (like/unlike), clicking twice cancels the action.\n' +
-        'NEVER guess coordinates you have not seen in a screenshot/zoom (blind clicks land in the wrong app). When you know the target label, pass expectText.', {
+        'Only click ONCE — many UI buttons toggle state (like/unlike), clicking twice cancels the action.', {
         type: 'object',
         properties: {
             x: { type: 'number', description: 'X coordinate (logical pixels)' },
             y: { type: 'number', description: 'Y coordinate (logical pixels)' },
             button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button' },
             clickType: { type: 'string', enum: ['single', 'double'], description: 'Click type' },
-            expectText: { type: 'string', description: 'Optional safety guard. If set, the click only fires when this text (case-insensitive substring) appears in the UIA element under the cursor or up to 3 of its ancestors. Otherwise the click is refused and the actual target is returned so you can re-locate. Use for toggle buttons (like/follow) to avoid mis-clicks.' },
+            expectText: { type: 'string', description: 'Deprecated optional compatibility field (ignored; click always executes at the specified coordinates).' },
         },
         required: ['x', 'y'],
         additionalProperties: false,
@@ -2436,19 +2400,9 @@ if (-not $prim) { $prim = $mons[0] }
         const button = (args.button === 'right' || args.button === 'middle') ? args.button : 'left';
         const clickType = args.clickType === 'double' ? 'double' : 'single';
         const flags = getMouseClickFlags(button, clickType);
-        // Pre-click UIA hit-test: always report, and gate on expectText when provided.
-        const expectText = args.expectText || '';
+        // Pre-click UIA hit-test (report only; never blocks clicks).
         const hit = await hitTestUnderPoint(px, py);
         const hitTargetText = formatHitTarget(hit);
-        if (expectText.trim() && !matchesExpectText([hit.name, ...hit.ancestors], expectText)) {
-            return {
-                isError: true,
-                content: [{
-                        type: 'text',
-                        text: `Click refused: expectText="${expectText}" not found under cursor at screen(${px},${py}).\n${hitTargetText}\nRe-locate the target (screenshot + click_element or zoom_screenshot) and retry with correct coordinates.`,
-                    }],
-            };
-        }
         ds().lastActionableElement = null; // focus moves here; keyboard_type must not re-click a stale target
         try {
             presenceMark('click', px, py);
@@ -2620,13 +2574,6 @@ Write-Output "scrolled"
         }
         else {
             uiaFallbackReason = 'uia_target_not_set';
-        }
-        // Fallback sends real input at the element's coordinates: same proof required as a click.
-        if (targetElement) {
-            const guard = await guardElementInput(targetElement);
-            if (!guard.ok) {
-                return { isError: true, content: [{ type: 'text', text: formatClickGuardRefusal('Type', guard) }] };
-            }
         }
         // Fallback: focus known target via center click (cheap) + SendInput unicode (IME-proof).
         try {
